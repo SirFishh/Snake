@@ -1,0 +1,34 @@
+// A `char32` holds one Unicode scalar value, which is one to four bytes of UTF-8.
+// A `char32` is checked when it is made, so a value that is not a scalar value cannot ordinarily be in one. It is
+// still checked here, because raw storage can contain one and the writer must preserve valid UTF-8.
+
+import Text::{ Debug, Display, IsScalarValue, RejectStyle, TextError };
+
+extend char32 : Display {
+    /// Writes this character, or the replacement character when the value is not one.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/character-text#char32-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        try RejectStyle(spec);
+        let value = self as uint32;
+        if !IsScalarValue(value) { return try FormatScalar(writer, spec, ReplacementCharacter); }
+        return try FormatScalar(writer, spec, value as char32);
+    }
+}
+
+extend char32 : Debug {
+    /// The same character, quoted, with a value that is not one preserved as `\u{xxxx}`.
+    /// Where `Display` writes U+FFFD, this writes the value itself, so raw storage containing a surrogate and storage
+    /// containing a number past the last scalar have different renderings.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/character-text#char32-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try WriteCharacterDebug(writer, self as uint32 as uint64, IsScalarValue(self as uint32));
+    }
+}

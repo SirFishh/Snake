@@ -1,0 +1,137 @@
+// One value, on the heap, with exactly one owner.
+// A `Box<T>` is the smallest thing that owns an allocation: it holds a value of `T` and the allocator that gave it
+// the storage, and it destroys the value and releases the storage when it goes. Copying is prohibited, so handing
+// one to a function or another binding requires an explicit move.
+// The allocator is held as an interface value rather than a type parameter, so `Box<T>` has one parameter rather
+// than two and a container of boxes does not have to name which allocator each came from. The cost is one indirect
+// call per allocation and release, which against the cost of allocating is not a cost at all.
+// Construction takes the value by value, which means it is consumed. Running out of memory is fatal: `Box<T>(...)`
+// terminates the program when the allocator refuses, as every owning type here does. `TryCreate` is for the code that
+// can recover; it throws the `AllocError` instead, and the value is then destroyed rather than leaked. Either way
+// nothing half-built exists — there is no state in which a `Box` holds an allocation it cannot release.
+// A box is *returned* rather than written through an out-parameter. Ownership is what forces it: the compiler
+// tracks a binding's initialization, and a write through a pointer is invisible to that tracking, so a box delivered
+// that way would be owned by a binding the compiler believes owns nothing. Returning it makes the transfer visible.
+
+import Allocator::{ AllocError, AllocationFailed, Allocator, Layout };
+
+/// One heap-allocated value of `T`, owned by exactly one holder.
+/// Move-only: its copy operation is prohibited and `~Box` releases its allocation. Transfer one with `move`; the
+/// source is then moved-out and reading it is rejected while compiling rather than at run time.
+/// The storage is released when the box is destroyed, at whichever scope exit, return, `break`, `continue` or
+/// overwriting assignment the value's life ends at.
+/// @typeParam T the type the box owns one of
+/// @see https://rux-lang.dev/docs/api/allocator/box
+pub struct Box<T> {
+    /// The allocation, or null for a box whose value has been taken out.
+    pointer: *var T;
+    /// The allocator the storage came from, which is the one it must go back to.
+    allocator: Allocator;
+}
+
+extend Box<T> {
+    /// Puts `value` on the heap and hands back the box that owns it.
+    /// `allocator` is borrowed for the call and kept in the box. `value` is consumed and the box owns it.
+    /// Terminates the program when the allocator refuses; `TryCreate` reports the refusal instead.
+    /// Runs in whatever time the allocator takes, and allocates exactly one block.
+    /// @param allocator where the storage comes from
+    /// @param value the value to move into it
+    /// @returns the box
+    /// @see https://rux-lang.dev/docs/api/allocator/box#create
+    pub func Box(allocator: Allocator, value: T) -> Self {
+        return try Box::TryCreate<T>(allocator, move value) catch { error => AllocationFailed(error) };
+    }
+
+    /// Puts `value` on the heap and hands back the box that owns it, or throws why the allocator refused.
+    /// `allocator` is borrowed for the call and kept in the box. `value` is consumed: on success the box owns it,
+    /// and on failure it is destroyed rather than leaked.
+    /// Runs in whatever time the allocator takes, and allocates exactly one block.
+    /// @param allocator where the storage comes from
+    /// @param value the value to move into it
+    /// @returns the box, or throws why the allocator refused
+    /// @see https://rux-lang.dev/docs/api/allocator/box#try-create
+    pub func TryCreate(allocator: Allocator, value: T) -> Self throws AllocError {
+        let layout = Layout::ForValue<T>();
+        let block = try allocator.Allocate(layout);
+        // Safety: `block` was just allocated with `Layout::ForValue<T>()`, so it is aligned and large enough for a
+        // `T`, and nothing else holds it or has written to it.
+        let typed = unsafe { block as *var T };
+        // Safety: as above, `typed` addresses fresh storage for one `T` with nothing in it to overwrite.
+        unsafe { *typed = move value; }
+        return Self { pointer: typed, allocator };
+    }
+
+    /// The value this box holds, borrowed where it sits, or `none` for a box whose value has been taken out.
+    /// `self` stays borrowed while the reference is in use, so the box cannot be emptied, moved or destroyed under it.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @returns a reference to the held value, or `none` when the box is empty
+    /// @see https://rux-lang.dev/docs/api/allocator/box#get
+    pub func Get(&self) -> &T? {
+        if self.pointer == null { return none; }
+        // Safety: the box invariant: a non-null `pointer`, checked above, addresses the value this box holds.
+        unsafe { return *self.pointer; }
+    }
+
+    /// The value this box holds, borrowed to be written where it sits, or `none` for a box whose value has been
+    /// taken out.
+    /// `self` stays borrowed exclusively while the reference is in use.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @returns a writable reference to the held value, or `none` when the box is empty
+    /// @see https://rux-lang.dev/docs/api/allocator/box#get-mutable
+    pub func GetMutable(&var self) -> &var T? {
+        if self.pointer == null { return none; }
+        // Safety: the box invariant: a non-null `pointer`, checked above, addresses the value this box holds.
+        unsafe { return *self.pointer; }
+    }
+
+    /// Whether this box still holds a value.
+    /// `self` is borrowed. False only for a box whose value `Take` has moved out, which is a box that owns
+    /// nothing and releases nothing.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @returns whether the box holds nothing
+    /// @see https://rux-lang.dev/docs/api/allocator/box#is-empty
+    pub func IsEmpty(&self) -> bool {
+        return self.pointer == null;
+    }
+
+    /// Moves the value out of the box, leaving the box empty, and releases the storage.
+    /// `self` is borrowed mutably and is left empty. Reports `none` only for a box that is already empty.
+    /// The storage goes back to the allocator here rather than at the box's destruction, so a caller taking the
+    /// value out does not have to keep the box alive afterwards.
+    /// Runs in whatever time the allocator takes.
+    /// @returns the held value, or `none` when the box is empty
+    /// @see https://rux-lang.dev/docs/api/allocator/box#take
+    pub func Take(&var self) -> T? {
+        if self.pointer == null { return none; }
+        let held = self.pointer;
+        // Safety: `held` is this box's live value, which is cleared below so it is moved out only once.
+        let value = unsafe { move *held };
+        let layout = Layout::ForValue<T>();
+        // The storage came from this allocator with this layout, so a refusal would be the allocator's own bug; the
+        // value is already out, and nothing the caller holds depends on the release.
+        try self.allocator.Deallocate(held as *var opaque, layout) catch { _ => {} };
+        self.pointer = null;
+        return .Some(move value);
+    }
+
+    /// Destroys the value and releases its storage, if the box still holds any.
+    /// Runs when the box's life ends, and does nothing for a box whose value was taken out. A box that was moved
+    /// away is not destroyed where it used to live, so the storage is released exactly once.
+    /// @see https://rux-lang.dev/docs/api/allocator/box#destructor
+    func ~Box(&var self) {
+        if self.pointer != null {
+            let held = self.pointer;
+            self.pointer = null;
+            // Safety: `held` is this box's live value, and the box was cleared above so nothing reaches it again.
+            unsafe { DestroyBoxValue<T>(held); }
+            try self.allocator.Deallocate(held as *var opaque, Layout::ForValue<T>()) catch { _ => {} };
+        }
+    }
+}
+
+// Moving the stored value into this helper destroys it before the allocation containing it is released. The raw
+// load is the allocator boundary: the compiler's explicit raw-storage move syntax lands in the ownership cutover.
+// Safety: `pointer` must address a live `T` that nothing reads or destroys afterwards.
+unsafe func DestroyBoxValue<T>(pointer: *var T) {
+    let taken = move pointer[0];
+}

@@ -1,0 +1,35 @@
+// A `char16` holds one UTF-16 code unit, which is one to three bytes of UTF-8.
+// A code unit that is half of a surrogate pair says nothing on its own: the character it belongs to is spread across
+// two of them, and one of them is all this sees. So it is written as the replacement character rather than as an
+// ill-formed sequence.
+
+import Text::{ Debug, Display, IsScalarValue, RejectStyle, TextError };
+
+extend char16 : Display {
+    /// Writes this code unit's character, or the replacement character when it is half of one.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/character-text#char16-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        try RejectStyle(spec);
+        let value = self as uint32;
+        if !IsScalarValue(value) { return try FormatScalar(writer, spec, ReplacementCharacter); }
+        return try FormatScalar(writer, spec, value as char32);
+    }
+}
+
+extend char16 : Debug {
+    /// The same character, quoted, with half of a pair preserved as `\u{xxxx}`.
+    /// Where `Display` writes U+FFFD for a surrogate half, this writes the code unit itself, so a high half and a
+    /// low half are told apart rather than rendered alike.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/character-text#char16-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try WriteCharacterDebug(writer, self as uint64, IsScalarValue(self as uint32));
+    }
+}

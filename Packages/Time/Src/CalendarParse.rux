@@ -1,0 +1,297 @@
+// Reading a calendar value out of text, and saying exactly what was wrong with it.
+// The old parser answered `bool` and wrote through output slots, which made every failure the same failure. A
+// caller could not tell a typo from a February the thirtieth, and could not point at the character: both are
+// "false", and both leave the caller re-reading its own input to guess.
+// So every parser here answers a `Result` and every failure carries a zero-based byte offset into the text it was
+// given. The categories are the ones a caller acts on differently. A malformed shape is the writer's mistake and
+// the offset is where the shape stopped matching. An invalid month, a nonexistent day and an out-of-range time are
+// well-formed text naming something that does not exist, which is a different mistake and usually a different
+// bug. An excessive fraction and an out-of-range offset are each a field that parsed and then would not fit.
+// End of input is an offset like any other: it is the text's length, which is where the missing character would
+// have gone.
+// The four entry points share their machinery rather than reimplementing it, so `ParseRfc3339` cannot disagree
+// with `ParseDate` about what a date is.
+
+import Text::ParseFailure;
+
+/// Why text could not be read as a calendar value.
+/// Failure-only: every case is a failure, and each carries the zero-based UTF-8 byte offset into the text where it
+/// was found. Success is `Result::Success`.
+/// Copy, carrying one offset.
+/// @see https://rux-lang.dev/docs/api/time/time-parse-error
+pub variant TimeParseError {
+    /// The text does not have the shape required: a missing separator, a non-digit where a digit belongs, text
+    /// after the value, or input that stops early. The offset is where the shape stopped matching, which is the
+    /// text's length when it ran out.
+    InvalidSyntax(uint),
+    /// A well-formed two-digit month naming no month. The offset is the first of its digits.
+    InvalidMonth(uint),
+    /// A well-formed day that the month does not have, such as the thirtieth of February. The offset is the first
+    /// of its digits.
+    NonexistentDay(uint),
+    /// A well-formed hour, minute or second outside its range. The offset is the first digit of the offending
+    /// field. Second 60 is not here: it is the leap second, and it folds rather than failing.
+    InvalidTime(uint),
+    /// More fraction digits than a nanosecond can hold. The offset is the first digit that could not be kept.
+    ExcessiveFraction(uint),
+    /// A well-formed offset outside what an offset may be. The offset is the sign that opened it.
+    InvalidOffset(uint)
+}
+
+extend TimeParseError : ParseFailure {
+    /// Where in the input the failure was found.
+    /// Borrows the error. Cannot fail; runs in constant time and allocates nothing.
+    /// @returns the zero-based UTF-8 byte offset, which is the text's length at end of input
+    /// @see https://rux-lang.dev/docs/api/time/time-parse-error#offset
+    pub func Offset(&self) -> uint {
+        return match self {
+            .InvalidSyntax(at) => at,
+            .InvalidMonth(at) => at,
+            .NonexistentDay(at) => at,
+            .InvalidTime(at) => at,
+            .ExcessiveFraction(at) => at,
+            .InvalidOffset(at) => at
+        };
+    }
+}
+
+
+// A cursor over the text being read, so the parsers share one notion of where they are.
+struct Reader {
+    text: char8[..];
+    at: uint;
+}
+
+func IsDigit(byte: char8) -> bool {
+    return byte >= c8'0' && byte <= c8'9';
+}
+
+// Reads exactly `count` digits, or reports where the run stopped being digits.
+func Digits(reader: &var Reader, count: uint) -> uint32 throws TimeParseError {
+    var total: uint32 = 0;
+    var taken: uint = 0;
+    while taken < count {
+        if reader.at >= reader.text.length {
+            throw .InvalidSyntax(reader.text.length);
+        }
+        // Safety: `reader.at` is below `reader.text.length`, checked above.
+        let byte = unsafe { reader.text.data[reader.at] };
+        if !IsDigit(byte) {
+            throw .InvalidSyntax(reader.at);
+        }
+        total = total * 10 + ((byte as uint32) - 0x30);
+        reader.at = reader.at + 1;
+        taken = taken + 1;
+    }
+    return total;
+}
+
+// Consumes exactly `byte`, or reports where something else was.
+func Literal(reader: &var Reader, byte: char8) throws TimeParseError {
+    if reader.at >= reader.text.length {
+        throw .InvalidSyntax(reader.text.length);
+    }
+    // Safety: `reader.at` is below `reader.text.length`, checked above.
+    if unsafe { reader.text.data[reader.at] } != byte {
+        throw .InvalidSyntax(reader.at);
+    }
+    reader.at = reader.at + 1;
+    return;
+}
+
+// The date-time separator, which RFC 3339 allows as `T`, `t` or a space.
+func ReadSeparator(reader: &var Reader) throws TimeParseError {
+    if reader.at >= reader.text.length {
+        throw .InvalidSyntax(reader.text.length);
+    }
+    // Safety: `reader.at` is below `reader.text.length`, checked above.
+    let byte = unsafe { reader.text.data[reader.at] };
+    if byte != c8'T' && byte != c8't' && byte != c8' ' {
+        throw .InvalidSyntax(reader.at);
+    }
+    reader.at = reader.at + 1;
+    return;
+}
+
+// Reads `YYYY-MM-DD` and validates it against the calendar.
+func ReadDate(reader: &var Reader) -> Date throws TimeParseError {
+    let year = try Digits(reader, 4);
+    try Literal(reader, c8'-');
+    let monthAt = reader.at;
+    let month = try Digits(reader, 2);
+    if month < 1 || month > 12 {
+        throw .InvalidMonth(monthAt);
+    }
+    try Literal(reader, c8'-');
+    let dayAt = reader.at;
+    let day = try Digits(reader, 2);
+    let made = Date::FromParts(year as int32, month as uint8, day as uint8);
+    if made == none {
+        // The month was already checked, so what is left is a day the month does not have.
+        throw .NonexistentDay(dayAt);
+    }
+    return (made ?? Date::FromEpochDays(0));
+}
+
+// Reads `HH:MM:SS` with an optional fraction, folding second 60 as the package policy requires.
+func ReadTime(reader: &var Reader) -> TimeOfDay throws TimeParseError {
+    let hourAt = reader.at;
+    let hour = try Digits(reader, 2);
+    if hour > 23 {
+        throw .InvalidTime(hourAt);
+    }
+    try Literal(reader, c8':');
+    let minuteAt = reader.at;
+    let minute = try Digits(reader, 2);
+    if minute > 59 {
+        throw .InvalidTime(minuteAt);
+    }
+    try Literal(reader, c8':');
+    let secondAt = reader.at;
+    var second = try Digits(reader, 2);
+    if second > 60 {
+        throw .InvalidTime(secondAt);
+    }
+
+    var nanosecond: uint32 = 0;
+    // Safety: the read runs only when `reader.at` is below `reader.text.length`, checked first.
+    if reader.at < reader.text.length && unsafe { reader.text.data[reader.at] } == c8'.' {
+        reader.at = reader.at + 1;
+        let firstDigit = reader.at;
+        var scale: uint32 = 100000000;
+        var taken: uint = 0;
+        // Safety: the read runs only when `reader.at` is below `reader.text.length`, checked first.
+        while reader.at < reader.text.length && IsDigit(unsafe { reader.text.data[reader.at] }) {
+            if taken == 9 {
+                throw .ExcessiveFraction(reader.at);
+            }
+            // Safety: `reader.at` is below `reader.text.length`, the loop condition.
+            let digit = unsafe { reader.text.data[reader.at] };
+            nanosecond = nanosecond + ((digit as uint32) - 0x30) * scale;
+            scale = scale / 10;
+            taken = taken + 1;
+            reader.at = reader.at + 1;
+        }
+        if taken == 0 {
+            throw .InvalidSyntax(firstDigit);
+        }
+    }
+
+    // The fold: second 60 becomes the last representable nanosecond of 59. A leap second is real, and a
+    // representation carrying it would make every consumer handle a sixtieth second that happens a few times a
+    // decade; this keeps ordering within the minute and loses under a nanosecond.
+    if second == 60 {
+        second = 59;
+        nanosecond = 999999999;
+    }
+    let made = TimeOfDay::FromParts(hour as uint8, minute as uint8, second as uint8, nanosecond);
+    if made == none {
+        throw .InvalidTime(hourAt);
+    }
+    return (made ?? TimeOfDay::Midnight());
+}
+
+// Reads `Z`, `z`, `+HH:MM` or `-HH:MM`.
+func ReadOffset(reader: &var Reader) -> UtcOffset throws TimeParseError {
+    if reader.at >= reader.text.length {
+        throw .InvalidSyntax(reader.text.length);
+    }
+    let signAt = reader.at;
+    // Safety: `reader.at` is below `reader.text.length`, checked above.
+    let mark = unsafe { reader.text.data[reader.at] };
+    if mark == c8'Z' || mark == c8'z' {
+        reader.at = reader.at + 1;
+        return UtcOffset::Utc();
+    }
+    if mark != c8'+' && mark != c8'-' {
+        throw .InvalidSyntax(reader.at);
+    }
+    reader.at = reader.at + 1;
+    let hours = try Digits(reader, 2);
+    try Literal(reader, c8':');
+    let minutes = try Digits(reader, 2);
+    var signedHours = hours as int32;
+    var signedMinutes = minutes as int32;
+    if mark == c8'-' {
+        signedHours = 0 - signedHours;
+        signedMinutes = 0 - signedMinutes;
+    }
+    let made = UtcOffset::Of(signedHours, signedMinutes);
+    if made == none {
+        throw .InvalidOffset(signAt);
+    }
+    return (made ?? UtcOffset::Utc());
+}
+
+// Reports text left over after a complete value, which is a syntax failure at the first unread byte.
+func AtEnd(reader: &Reader) throws TimeParseError {
+    if reader.at != reader.text.length {
+        throw .InvalidSyntax(reader.at);
+    }
+    return;
+}
+
+/// Reads `YYYY-MM-DD`.
+/// Strict: four year digits, two month digits, two day digits, dashes between, and nothing after.
+/// Reports `InvalidSyntax` for a shape that does not match, `InvalidMonth` for a month outside 1 through 12, and
+/// `NonexistentDay` for a day the month does not have. Each carries the byte offset where it was found.
+/// @param text the text to read
+/// @returns the date, or why the text is not one
+/// @see https://rux-lang.dev/docs/api/time/date#parse-date
+pub func ParseDate(text: char8[..]) -> Date throws TimeParseError {
+    var reader = Reader { text, at: 0 };
+    let date = try ReadDate(reader);
+    try AtEnd(reader);
+    return date;
+}
+
+/// Reads `HH:MM:SS` with an optional fractional second.
+/// Reports `InvalidSyntax` for a shape that does not match, `InvalidTime` for a field outside its range, and
+/// `ExcessiveFraction` for more fraction digits than a nanosecond holds. Second 60 folds rather than failing.
+/// @param text the text to read
+/// @returns the time of day, or why the text is not one
+/// @see https://rux-lang.dev/docs/api/time/time-of-day#parse-time-of-day
+pub func ParseTimeOfDay(text: char8[..]) -> TimeOfDay throws TimeParseError {
+    var reader = Reader { text, at: 0 };
+    let time = try ReadTime(reader);
+    try AtEnd(reader);
+    return time;
+}
+
+/// Reads `YYYY-MM-DDTHH:MM:SS[.fraction]`, with no offset.
+/// The separator may be `T`, `t` or a space, which is as far as the RFC 3339 liberality goes. No offset is read,
+/// and one present is text after the value: a `DateTime` has nowhere to keep an offset, so accepting one would
+/// discard it silently. `ParseRfc3339` is what reads a moment that carries one.
+/// The failures `ParseDate` and `ParseTimeOfDay` report, at their offsets within this text.
+/// @param text the text to read
+/// @returns the local date and time, or why the text is not one
+/// @see https://rux-lang.dev/docs/api/time/date-time#parse-date-time
+pub func ParseDateTime(text: char8[..]) -> DateTime throws TimeParseError {
+    var reader = Reader { text, at: 0 };
+    let date = try ReadDate(reader);
+    try ReadSeparator(reader);
+    let time = try ReadTime(reader);
+    try AtEnd(reader);
+    return DateTime { date, time };
+}
+
+/// Reads `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`.
+/// The offset is required, which is what RFC 3339 requires and what makes the result a moment rather than a local
+/// reading. Second 60 folds to the last nanosecond of second 59, as this package's leap-second policy states;
+/// formatting never produces second 60, so the fold is one-way and the round trip is clean for every ordinary
+/// moment.
+/// The failures the date, time and offset readers report, plus `InvalidSyntax` for text after the offset. Each
+/// carries the byte offset where it was found.
+/// @param text the text to read
+/// @returns the moment with the offset it was stated in, or why the text is not one
+/// @see https://rux-lang.dev/docs/api/time/offset-date-time#parse-rfc3339
+pub func ParseRfc3339(text: char8[..]) -> OffsetDateTime throws TimeParseError {
+    var reader = Reader { text, at: 0 };
+    let date = try ReadDate(reader);
+    try ReadSeparator(reader);
+    let time = try ReadTime(reader);
+    let offset = try ReadOffset(reader);
+    try AtEnd(reader);
+    return
+        OffsetDateTime(DateTime { date, time }, offset);
+}

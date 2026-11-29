@@ -1,0 +1,19 @@
+[Manifest]
+Version = 1
+
+[Package]
+Name = "snake"
+Version = "0.1.0"
+Type = "Executable"
+
+[Dependencies]
+
+Io = { Path = "Packages/Io"}
+Core = { Path = "Packages/Core"}
+Memory = { Path = "Packages/Memory"}
+Windows = { Path = "Packages/Windows"}
+Allocator = { Path = "Packages/Allocator"}
+Text = { Path = "Packages/Text"}
+Unicode = { Path = "Packages/Unicode"}
+Format = { Path = "Packages/Format"}
+Time = { Path = "Packages/Time"}

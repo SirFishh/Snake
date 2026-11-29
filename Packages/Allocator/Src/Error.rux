@@ -1,0 +1,52 @@
+// Why an allocation did not happen.
+// An allocator that fails has to say so in a way the caller can act on, and "null" is not that: it cannot tell a
+// request that was too large from one the system refused from one the allocator was never able to serve. These are
+// the four answers, and every allocator in this package gives one of them.
+// Every case is a failure. An allocator returns its address or completion and declares `throws AllocError`, so
+// success is the return value rather than a member of this enum, and a call nobody marks with `try` is diagnosed.
+// The owning types built on an allocator treat a refusal as fatal: a `Box`, an `Rc`, a collection or a string that
+// cannot get storage terminates the program through `AllocationFailed`, and its `Try*` operations hand the
+// `AllocError` back instead to the code that can recover.
+
+import Core::Panic;
+
+/// Why an allocation, reallocation or release did not do what was asked.
+/// @see https://rux-lang.dev/docs/api/allocator/alloc-error
+pub enum AllocError: uint8 {
+    /// The layout cannot be served by this allocator at all: an alignment stricter than it can give, or a size it
+    /// could never hold. A different allocator might succeed; retrying with this one will not.
+    Unsupported = 1,
+    /// The allocator has no storage left. A smaller request might succeed, and so might this one later.
+    OutOfMemory = 2,
+    /// The arguments do not describe an allocation this allocator handed out — a pointer it did not give, or a
+    /// layout that does not match the one it was given with. This is a caller's mistake rather than a shortage.
+    InvalidBlock = 3
+}
+
+extend AllocError {
+    /// Whether a later attempt could plausibly succeed.
+    /// `self` is borrowed. True only for `OutOfMemory`, which is a shortage rather than a mistake: `Unsupported` and
+    /// `InvalidBlock` describe the request rather than the moment, so repeating either gives the same answer.
+    /// @returns whether asking again later could succeed
+    /// @see https://rux-lang.dev/docs/api/allocator/alloc-error#is-transient
+    pub func IsTransient(self) -> bool {
+        return self == Self::OutOfMemory;
+    }
+}
+
+/// Terminates the program, reporting that an allocation was refused and why.
+/// This is what an owning type does when the storage it needs cannot be had: running out of memory is not an error
+/// its caller is expected to handle, and code that can recover calls the type's `Try*` operation instead. Does not
+/// unwind, so no destructor runs.
+/// A size that cannot be represented at all, such as a capacity whose byte count overflows, is reported as
+/// `Unsupported`: no allocator could serve it.
+/// @param error why the allocator refused
+/// @see https://rux-lang.dev/docs/api/allocator/alloc-error#allocation-failed
+#NoReturn
+pub func AllocationFailed(error: AllocError) {
+    match error {
+        .OutOfMemory => Panic("out of memory"),
+        .Unsupported => Panic("allocation size or alignment cannot be served"),
+        .InvalidBlock => Panic("allocator refused a block it did not hand out")
+    }
+}

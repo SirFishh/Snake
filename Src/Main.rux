@@ -1,0 +1,21 @@
+import Io::{Print, PrintLine};
+import Time::{SleepFor, Duration};
+
+
+const UpdateTime = Duration::FromSeconds(1);
+
+func ClearScreen()
+{
+    PrintLine("\u{1B}[2J\u{1B}");
+}
+
+
+func Main() -> int {
+    PrintLine("Hello world");
+
+    try SleepFor(UpdateTime) catch {
+        _ => { Print("Time Error"); }
+    };
+    ClearScreen();
+    return 0;
+}

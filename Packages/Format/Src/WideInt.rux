@@ -1,0 +1,254 @@
+// The three integer widths past the machine word.
+// A `uint512` in decimal is one hundred fifty-five digits, and its digit loop is the same division loop every
+// narrower width uses — the arithmetic itself is the compiler's, which lowers wide division natively. What differs
+// per width is only the type the loop runs in, so each width carries its loop and everything after the digits is
+// shared with the narrow widths through `WriteIntegerDigits`.
+// The magnitude of a negative value is taken in the unsigned counterpart, for the reason the narrow widths do it:
+// the most negative value of any signed width has no positive counterpart to negate into, and two's complement in
+// the unsigned type is right for it and for every other value.
+
+import Core::{ int128, int256, int512 };
+import Text::{ Debug, Display, FormatBase, FormatError, FormatSpec, TextFailureKind, TextWriter, WriteAligned };
+
+// The digits of a `uint128`, least significant first, in the spec's base.
+func WriteDigits128(writer: &var TextWriter, spec: FormatSpec, magnitude: uint128, negative: bool) throws FormatError {
+    var digits: char8[128];
+    var count: uint = 0;
+    var radix: uint128 = 10;
+    if spec.Base() == FormatBase::Binary {
+        radix = 2;
+    }
+    else if spec.Base() == FormatBase::Octal {
+        radix = 8;
+    }
+    else if spec.Base() == FormatBase::LowerHex || spec.Base() == FormatBase::UpperHex {
+        radix = 16;
+    }
+    let letter = if spec.Base() == FormatBase::UpperHex { 0x37u64 } else { 0x57u64 };
+    var rest = magnitude;
+    if rest == 0 {
+        digits[0] = c8'0';
+        count = 1;
+    }
+    while rest > 0 {
+        let digit = (rest % radix) as uint64;
+        digits[count] = (if digit < 10 { digit + 0x30 } else { digit + letter }) as char8;
+        count = count + 1;
+        rest = rest / radix;
+    }
+    return try WriteIntegerDigits(writer, spec, digits[..count], count, negative);
+}
+
+extend uint128 : Display {
+    /// Writes this value's digits in the spec's base.
+    /// Allocates nothing: the digits go into a buffer on the stack — 128 bytes covers the binary rendering,
+    /// which is the longest — and reach the writer one piece at a time.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint128-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try WriteDigits128(writer, spec, self, false);
+    }
+}
+
+extend uint128 : Debug {
+    /// The same digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint128-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
+
+extend int128 : Display {
+    /// Writes this value's sign and digits in the spec's base.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int128-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        let negative = self < 0;
+        let magnitude = if negative { ~self.Truncate<uint128>() + 1 } else { self as uint128 };
+        return try WriteDigits128(writer, spec, magnitude, negative);
+    }
+}
+
+extend int128 : Debug {
+    /// The same sign and digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int128-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
+
+// The digits of a `uint256`, least significant first, in the spec's base.
+func WriteDigits256(writer: &var TextWriter, spec: FormatSpec, magnitude: uint256, negative: bool) throws FormatError {
+    var digits: char8[256];
+    var count: uint = 0;
+    var radix: uint256 = 10;
+    if spec.Base() == FormatBase::Binary {
+        radix = 2;
+    }
+    else if spec.Base() == FormatBase::Octal {
+        radix = 8;
+    }
+    else if spec.Base() == FormatBase::LowerHex || spec.Base() == FormatBase::UpperHex {
+        radix = 16;
+    }
+    let letter = if spec.Base() == FormatBase::UpperHex { 0x37u64 } else { 0x57u64 };
+    var rest = magnitude;
+    if rest == 0 {
+        digits[0] = c8'0';
+        count = 1;
+    }
+    while rest > 0 {
+        let digit = (rest % radix) as uint64;
+        digits[count] = (if digit < 10 { digit + 0x30 } else { digit + letter }) as char8;
+        count = count + 1;
+        rest = rest / radix;
+    }
+    return try WriteIntegerDigits(writer, spec, digits[..count], count, negative);
+}
+
+extend uint256 : Display {
+    /// Writes this value's digits in the spec's base.
+    /// Allocates nothing: the digits go into a buffer on the stack — 256 bytes covers the binary rendering,
+    /// which is the longest — and reach the writer one piece at a time.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint256-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try WriteDigits256(writer, spec, self, false);
+    }
+}
+
+extend uint256 : Debug {
+    /// The same digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint256-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
+
+extend int256 : Display {
+    /// Writes this value's sign and digits in the spec's base.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int256-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        let negative = self < 0;
+        let magnitude = if negative { ~self.Truncate<uint256>() + 1 } else { self as uint256 };
+        return try WriteDigits256(writer, spec, magnitude, negative);
+    }
+}
+
+extend int256 : Debug {
+    /// The same sign and digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int256-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
+
+// The digits of a `uint512`, least significant first, in the spec's base.
+func WriteDigits512(writer: &var TextWriter, spec: FormatSpec, magnitude: uint512, negative: bool) throws FormatError {
+    var digits: char8[512];
+    var count: uint = 0;
+    var radix: uint512 = 10;
+    if spec.Base() == FormatBase::Binary {
+        radix = 2;
+    }
+    else if spec.Base() == FormatBase::Octal {
+        radix = 8;
+    }
+    else if spec.Base() == FormatBase::LowerHex || spec.Base() == FormatBase::UpperHex {
+        radix = 16;
+    }
+    let letter = if spec.Base() == FormatBase::UpperHex { 0x37u64 } else { 0x57u64 };
+    var rest = magnitude;
+    if rest == 0 {
+        digits[0] = c8'0';
+        count = 1;
+    }
+    while rest > 0 {
+        let digit = (rest % radix) as uint64;
+        digits[count] = (if digit < 10 { digit + 0x30 } else { digit + letter }) as char8;
+        count = count + 1;
+        rest = rest / radix;
+    }
+    return try WriteIntegerDigits(writer, spec, digits[..count], count, negative);
+}
+
+extend uint512 : Display {
+    /// Writes this value's digits in the spec's base.
+    /// Allocates nothing: the digits go into a buffer on the stack — 512 bytes covers the binary rendering,
+    /// which is the longest — and reach the writer one piece at a time.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint512-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try WriteDigits512(writer, spec, self, false);
+    }
+}
+
+extend uint512 : Debug {
+    /// The same digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#uint512-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
+
+extend int512 : Display {
+    /// Writes this value's sign and digits in the spec's base.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int512-write-display
+    pub func WriteDisplay(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        let negative = self < 0;
+        let magnitude = if negative { ~self.Truncate<uint512>() + 1 } else { self as uint512 };
+        return try WriteDigits512(writer, spec, magnitude, negative);
+    }
+}
+
+extend int512 : Debug {
+    /// The same sign and digits.
+    /// Reports whatever the writer reported, stopping at the first refusal.
+    /// @param writer the destination
+    /// @param spec what the placeholder asked for
+    /// @returns success when the complete rendering was accepted
+    /// @see https://rux-lang.dev/docs/api/format/integer-text#int512-write-debug
+    pub func WriteDebug(&self, writer: &var TextWriter, spec: FormatSpec) throws FormatError {
+        return try self.WriteDisplay(writer, spec);
+    }
+}
