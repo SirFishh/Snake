@@ -1,3 +1,4 @@
 # Rux build outputs
 Bin/
 Temp/
+*.dll

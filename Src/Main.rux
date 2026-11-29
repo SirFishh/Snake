@@ -4,11 +4,20 @@ import Time::{SleepFor, Duration};
 
 const UpdateTime = Duration::FromSeconds(1);
 
+
+#Link("ucrtbase.dll", "_getch")
+extern func GetChar() -> int;
+
+#Link("ucrtbase.dll", "_kbhit")
+extern func KeyboardHit() -> int;
+
+#Link("pdcurses.dll", "initscr")
+extern func Initsrc();
+
 func ClearScreen()
 {
     PrintLine("\u{1B}[2J\u{1B}");
 }
-
 
 func Main() -> int {
     PrintLine("Hello world");
@@ -17,5 +26,7 @@ func Main() -> int {
         _ => { Print("Time Error"); }
     };
     ClearScreen();
+
+    unsafe { Initsrc(); }
     return 0;
 }
