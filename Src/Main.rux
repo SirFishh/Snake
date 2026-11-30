@@ -1,18 +1,37 @@
 import Io::{Print, PrintLine};
 import Time::{SleepFor, Duration};
 
-
-const UpdateTime = Duration::FromSeconds(1);
-
-
-#Link("ucrtbase.dll", "_getch")
-extern func GetChar() -> int;
-
-#Link("ucrtbase.dll", "_kbhit")
-extern func KeyboardHit() -> int;
+#Link("ucrtbase.dll", "setlocale")
+extern func SetLocale(machine: int, locale: *char8);
 
 #Link("pdcurses.dll", "initscr")
-extern func Initsrc();
+extern func Initscr() -> *opaque;
+//*opaque like void* in C
+
+#Link("pdcurses.dll", "printw")
+extern func PrintW(ch: *char8);
+
+#Link("pdcurses.dll", "refresh")
+extern func Refresh();
+
+#Link("pdcurses.dll", "wgetch")
+extern func Getch(window: *opaque) -> int;
+
+#Link("pdcurses.dll", "endwin")
+extern func Endwin();
+
+#Link("pdcurses.dll", "noecho")
+extern func NoEcho();
+
+#Link("pdcurses.dll", "mvaddch")
+extern func MoveAddChar(x: uint, y: uint, ch: char32);
+
+
+
+const UpdateTime = Duration::FromSeconds(1);
+const MapSize: uint = 10;
+
+
 
 func ClearScreen()
 {
@@ -20,13 +39,53 @@ func ClearScreen()
 }
 
 func Main() -> int {
-    PrintLine("Hello world");
 
-    try SleepFor(UpdateTime) catch {
-        _ => { Print("Time Error"); }
-    };
-    ClearScreen();
 
-    unsafe { Initsrc(); }
+    var windowShouldClose: bool = false;
+    
+    var win = unsafe { Initscr()};
+    var test: char8[..] = "Snake game";
+    //TODO: Fix title
+
+    //grid [row][column]
+    var map: char[MapSize][MapSize] = [['n'; MapSize]; MapSize];
+    
+    
+    unsafe {PrintW(test.data)};
+    
+    var snakePosX: uint = MapSize / 2;
+    var snakePosY: uint = MapSize / 2;
+    //Main game loop
+    while(!windowShouldClose)
+    {
+        //Map render
+        for y in 0..map.length {
+            for x in 0..map[y].length {
+                unsafe {MoveAddChar(x, y, '.')};
+            }
+        }
+
+        //Snake render
+        unsafe {MoveAddChar(snakePosY, snakePosX, '@')};
+
+        unsafe {Refresh()};
+        var key = unsafe {Getch(win)};
+
+        //TODO: Fix input
+        if key == 'd'
+        {
+            snakePosX += 1;
+        }
+        if key == 'q'
+        {
+            windowShouldClose = true;
+        }
+    }
+    unsafe {Endwin()};
+    
+    //try SleepFor(UpdateTime) catch { _ => { Print("Time Error"); }};
+    
+    PrintLine(windowShouldClose);
+    
     return 0;
 }
