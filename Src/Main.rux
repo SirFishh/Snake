@@ -1,5 +1,6 @@
 import Io::{Print, PrintLine};
 import Time::{SleepFor, Duration};
+import Thread::{Spawn, JoinHandle, ThreadError};
 
 #Link("ucrtbase.dll", "setlocale")
 extern func SetLocale(machine: int, locale: *char8);
@@ -26,35 +27,44 @@ extern func NoEcho();
 #Link("pdcurses.dll", "mvaddch")
 extern func MoveAddChar(x: uint, y: uint, ch: char32);
 
-
-
-const UpdateTime = Duration::FromSeconds(1);
-const MapSize: uint = 10;
+#Link("pdcurses.dll", "nodelay")
+extern func NoDelay(window: *opaque, flag: bool);
 
 
 
-func ClearScreen()
+const UpdateTime = Duration::FromMilliseconds(400);
+const MapSize: int = 10;
+
+
+struct Span {
+    first: uint64;
+    last: uint64;
+}
+pub struct Axis
 {
-    PrintLine("\u{1B}[2J\u{1B}");
+    x: int;
+    y: int;
 }
 
-func Main() -> int {
 
-
-    var windowShouldClose: bool = false;
+func Main() -> int  {
     
-    var win = unsafe { Initscr()};
-    var test: char8[..] = "Snake game";
-    //TODO: Fix title
+    var moveVector: Axis = Axis{x: 1, y: 0};
+    var windowShouldClose: bool = false;
 
+    let win: *opaque = unsafe { Initscr()};
+    
     //grid [row][column]
     var map: char[MapSize][MapSize] = [['n'; MapSize]; MapSize];
     
     
     unsafe {PrintW(test.data)};
+
+    unsafe {NoEcho()};
+    unsafe {NoDelay(win, true)};
     
-    var snakePosX: uint = MapSize / 2;
-    var snakePosY: uint = MapSize / 2;
+    var snakePosX: int = MapSize / 2;
+    var snakePosY: int = MapSize / 2;
     //Main game loop
     while(!windowShouldClose)
     {
@@ -64,26 +74,45 @@ func Main() -> int {
                 unsafe {MoveAddChar(x, y, '.')};
             }
         }
-
+        
         //Snake render
-        unsafe {MoveAddChar(snakePosY, snakePosX, '@')};
-
-        unsafe {Refresh()};
-        var key = unsafe {Getch(win)};
-
+        
+        
         //TODO: Fix input
+        var key = unsafe {Getch(win)}; 
         if key == 'd'
         {
-            snakePosX += 1;
+            moveVector.x = 1;
+            moveVector.y = 0;
+        }
+        if key == 'a'
+        {
+            moveVector.x = -1;
+            moveVector.y = 0;
+        }
+        if key == 'w'
+        {
+            moveVector.x = 0;
+            moveVector.y = -1;
+        }
+        if key == 's'
+        {
+            moveVector.x = 0;
+            moveVector.y = 1;
         }
         if key == 'q'
         {
             windowShouldClose = true;
         }
+        
+        snakePosX += moveVector.x;
+        snakePosY += moveVector.y;
+        unsafe {MoveAddChar(snakePosY as uint, snakePosX as uint, '@')};
+        unsafe {Refresh()};
+        try SleepFor(UpdateTime) catch { _ => { Print("Time Error"); }};
     }
     unsafe {Endwin()};
     
-    //try SleepFor(UpdateTime) catch { _ => { Print("Time Error"); }};
     
     PrintLine(windowShouldClose);
     
