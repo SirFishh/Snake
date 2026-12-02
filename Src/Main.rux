@@ -1,6 +1,5 @@
 import Io::{Print, PrintLine};
 import Time::{SleepFor, Duration};
-import Thread::{Spawn, JoinHandle, ThreadError};
 
 #Link("ucrtbase.dll", "setlocale")
 extern func SetLocale(machine: int, locale: *char8);
@@ -56,9 +55,6 @@ func Main() -> int  {
     
     //grid [row][column]
     var map: char[MapSize][MapSize] = [['n'; MapSize]; MapSize];
-    
-    
-    unsafe {PrintW(test.data)};
 
     unsafe {NoEcho()};
     unsafe {NoDelay(win, true)};
