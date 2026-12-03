@@ -1,0 +1,381 @@
+// A map that keeps its keys in order.
+// `HashMap` is the one to reach for by default: it answers a lookup in constant expected time and this one takes a
+// pointer chase per level. What this offers instead is order. It walks its entries smallest key first, answers what
+// the nearest key above or below a bound is, and hands back everything between two bounds — none of which a hash
+// table can do at all, since a hash scatters keys on purpose and moves them between slots whenever it grows.
+// The ordering is the caller's, given once as a function and used for every descent. It has to be consistent, the
+// same every call, and agree with equality: two keys that compare `Equal` are one key here, and the second to
+// arrive replaces the first's value. `Comparing` has ready-made ones for the usual key types.
+// The balancing, the node ownership and the ordered walk are `Tree`'s; this is the map's shape over them.
+
+import Allocator::Allocator;
+import Core::Ordering;
+
+/// An ordered map from keys to values.
+/// Move-only: it owns every node and everything in them.
+/// @typeParam K the key type
+/// @typeParam V the value type
+/// @see https://rux-lang.dev/docs/api/collections/tree-map
+pub struct TreeMap<K, V> {
+    /// The nodes, and the balancing that keeps them shallow.
+    tree: Tree<K, V>;
+    /// The order the keys are kept in. Fixed when the map is made.
+    compare: func(K, K) -> Ordering;
+}
+
+extend TreeMap<K, V> {
+    /// An empty map ordered by `compare`, which has allocated nothing.
+    /// `allocator` is borrowed for the call and kept for the map's life. `compare` must impose the same order every
+    /// call; a map whose comparison changes under it loses entries it still holds.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @param allocator where the storage comes from
+    /// @param compare how two keys order against each other
+    /// @returns an empty collection that has taken no storage yet
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#new
+    pub func TreeMap(allocator: Allocator, compare: func(K, K) -> Ordering) -> Self {
+        return Self { tree: Tree<K, V>(allocator), compare };
+    }
+
+    /// How many entries the map holds.
+    /// @returns how many entries it holds
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#length
+    pub func Length(&self) -> uint {
+        return self.tree.length;
+    }
+
+    /// Whether the map holds no entries.
+    /// @returns whether it holds nothing
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#is-empty
+    pub func IsEmpty(&self) -> bool {
+        return self.tree.length == 0;
+    }
+
+    /// Whether `key` has a value in the map.
+    /// Runs in time proportional to the height, which is at most twice the logarithm of the length.
+    /// @param key the key to look up
+    /// @returns whether an entry with that key is present
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#contains-key
+    pub func ContainsKey(&self, key: K) -> bool {
+        return self.tree.Find(key, self.compare) != null;
+    }
+
+    /// A copy of the value stored under `key`, or `none`.
+    /// @param key the key to look up
+    /// @returns a copy of the value, or `none` when the key is absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#get
+    pub func Get(&self, key: K) -> V? {
+        let node = self.tree.Find(key, self.compare);
+        if node == null { return none; }
+        // Safety: the tree invariant: `node` is non-null, checked above, and `Find` hands back only live nodes.
+        return .Some(unsafe { node.value });
+    }
+
+    /// The value stored under `key`, borrowed where it sits, or `none`.
+    /// `self` stays borrowed while the reference is in use, so nothing can be inserted or removed under it.
+    /// @param key the key to look up
+    /// @returns a reference to the value, or `none` when the key is absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#find
+    pub func Find(&self, key: K) -> &V? {
+        let node = self.tree.Find(key, self.compare);
+        if node == null { return none; }
+        // Safety: the tree invariant: `node` is non-null, checked above, and `Find` hands back only live nodes.
+        unsafe { return node.value; }
+    }
+
+    /// The value stored under `key`, borrowed to be written where it sits, or `none`.
+    /// `self` stays borrowed exclusively while the reference is in use. Assigning through it replaces the value and
+    /// destroys the one that was there.
+    /// @param key the key to look up
+    /// @returns a writable reference to the value, or `none` when the key is absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#find-mutable
+    pub func FindMutable(&var self, key: K) -> &var V? {
+        let node = self.tree.Find(key, self.compare);
+        if node == null { return none; }
+        // Safety: the tree invariant: `node` is non-null, checked above, and `Find` hands back only live nodes.
+        unsafe { return node.value; }
+    }
+
+    /// Stores `value` under `key`, replacing and destroying whatever was there.
+    /// Takes ownership of both. Terminates the program when the node cannot be allocated. `Replace` is the one to use
+    /// when the displaced value is wanted.
+    /// Runs in time proportional to the height, with at most two rotations, and allocates one node for a key that is
+    /// new and nothing at all for one already there.
+    /// @param key the key to look up
+    /// @param value the value to act on
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#insert
+    pub func Insert(&var self, key: K, value: V) {
+        // The displaced value, if any, is destroyed when the discarded optional's life ends.
+        let replaced = self.tree.Attach(move key, move value, self.compare);
+    }
+
+    /// Stores `value` under `key` and hands back the value it displaced, or `none` for a key that was not there.
+    /// Terminates the program when the node for a new key cannot be allocated.
+    /// @param key the key to look up
+    /// @param value the value to act on
+    /// @returns the value that was there, or `none` when the key was absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#replace
+    pub func Replace(&var self, key: K, value: V) -> V? {
+        return self.tree.Attach(move key, move value, self.compare);
+    }
+
+    /// Takes the entry stored under `key` out of the map and hands its value back, or `none`.
+    /// Cannot fail. Runs in time proportional to the height, with at most three rotations, and allocates nothing.
+    /// @param key the key to look up
+    /// @returns the value that was stored, or `none` when the key was absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#remove
+    pub func Remove(&var self, key: K) -> V? {
+        let node = self.tree.Find(key, self.compare);
+        if node == null { return none; }
+        // Safety: `node` is non-null, checked above, and `Find` hands back only live nodes of this tree.
+        let entry = unsafe { self.tree.Detach(node) };
+        return .Some(entry.value);
+    }
+
+    /// Takes the entry stored under `key` out and hands back the key as well as the value, or `none`.
+    /// The key that comes back is the one the map was holding, which for a key type where equal is not identical is
+    /// the one every entry below it was ordered against, not the one just passed in.
+    /// @param key the key to look up
+    /// @returns the whole entry, or `none` when the key was absent
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#remove-entry
+    pub func RemoveEntry(&var self, key: K) -> KeyValue<K, V>? {
+        let node = self.tree.Find(key, self.compare);
+        if node == null { return none; }
+        // Safety: `node` is non-null, checked above, and `Find` hands back only live nodes of this tree.
+        let entry = unsafe { self.tree.Detach(node) };
+        return .Some(move entry);
+    }
+
+    /// Destroys every entry, leaving an empty map that is still usable.
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#clear
+    pub func Clear(&var self) {
+        self.tree.Clear();
+    }
+
+    // The entry a node holds, or `none` for a node that is not there. Every ordered query ends in one of these, and
+    // writing it once keeps the null check off each of them.
+    // Safety: `node` must be null or a live node of a tree.
+    unsafe func EntryOf(node: *var TreeNode<K, V>) -> KeyValue<K, V>? {
+        if node == null { return none; }
+        return .Some(KeyValue<K, V> { key: node.key, value: node.value });
+    }
+
+    /// The entry with the smallest key, or `none` for an empty map.
+    /// Runs in time proportional to the height and allocates nothing.
+    /// @returns the entry with the smallest key, or `none` when empty
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#first
+    pub func First(&self) -> KeyValue<K, V>? {
+        // Safety: the tree invariant: `root` is null or a live node, and so is the leftmost node below it.
+        return unsafe { TreeMap::EntryOf<K, V>(Tree::Minimum<K, V>(self.tree.root)) };
+    }
+
+    /// The entry with the largest key, or `none` for an empty map.
+    /// @returns the entry with the largest key, or `none` when empty
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#last
+    pub func Last(&self) -> KeyValue<K, V>? {
+        // Safety: the tree invariant: `root` is null or a live node, and so is the rightmost node below it.
+        return unsafe { TreeMap::EntryOf<K, V>(Tree::Maximum<K, V>(self.tree.root)) };
+    }
+
+    /// The entry with the largest key at or below `key`, or `none` when every key is above it.
+    /// The descent remembers the last node it passed on the low side, which is the answer wherever it ends: once it
+    /// has gone right of a key, nothing further down is smaller than that key.
+    /// Runs in time proportional to the height and allocates nothing.
+    /// @param key the key to look up
+    /// @returns the entry with the largest key at or below `key`, or `none`
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#floor
+    pub func Floor(&self, key: K) -> KeyValue<K, V>? {
+        var best: *var TreeNode<K, V> = null;
+        var walk = self.tree.root;
+        while walk != null {
+            // Safety: the tree invariant: `walk` is non-null, checked by the loop, so it is a live node of the tree.
+            let order = unsafe { self.compare(key, walk.key) };
+            // Safety: the tree invariant: `walk` is still that live node.
+            if order.IsEqual() { return unsafe { TreeMap::EntryOf<K, V>(walk) }; }
+            if order.IsGreater() {
+                best = walk;
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.right };
+            }
+            else {
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.left };
+            }
+        }
+        // Safety: the tree invariant: `best` is null or a node the descent passed, and so a live one.
+        return unsafe { TreeMap::EntryOf<K, V>(best) };
+    }
+
+    /// The entry with the smallest key at or above `key`, or `none` when every key is below it.
+    /// @param key the key to look up
+    /// @returns the entry with the smallest key at or above `key`, or `none`
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#ceiling
+    pub func Ceiling(&self, key: K) -> KeyValue<K, V>? {
+        var best: *var TreeNode<K, V> = null;
+        var walk = self.tree.root;
+        while walk != null {
+            // Safety: the tree invariant: `walk` is non-null, checked by the loop, so it is a live node of the tree.
+            let order = unsafe { self.compare(key, walk.key) };
+            // Safety: the tree invariant: `walk` is still that live node.
+            if order.IsEqual() { return unsafe { TreeMap::EntryOf<K, V>(walk) }; }
+            if order.IsLess() {
+                best = walk;
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.left };
+            }
+            else {
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.right };
+            }
+        }
+        // Safety: the tree invariant: `best` is null or a node the descent passed, and so a live one.
+        return unsafe { TreeMap::EntryOf<K, V>(best) };
+    }
+
+    /// A walk over this map, smallest key first, leaving it untouched.
+    /// `self` is borrowed and must outlive the walk, which must not run across an insertion or a removal.
+    /// @returns a cursor over the entries in key order
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#iterate
+    pub func Iterate(&self) -> TreeMapIterator<K, V> {
+        // Safety: the tree invariant: `root` is null or a live node of the tree.
+        return TreeMapIterator<K, V> { next: unsafe { Tree::Minimum<K, V>(self.tree.root) } };
+    }
+
+    /// A walk over the entries whose keys are at or above `start` and below `end`.
+    /// Half-open, so `Range(a, b)` and `Range(b, c)` together give exactly `Range(a, c)` with nothing repeated and
+    /// nothing missed. A range whose `end` is not above its `start` hands back nothing.
+    /// Starting costs a descent rather than a walk from the smallest key, so a small range out of a large map is
+    /// cheap.
+    /// `self` is borrowed and must outlive the walk, which must not run across an insertion or a removal.
+    /// @param start the first element, inclusive
+    /// @param end the element one past the last, exclusive
+    /// @returns a cursor over the entries whose keys fall in `[start, end)`
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#range
+    pub func Range(&self, start: K, end: K) -> TreeMapRangeIterator<K, V> {
+        var first: *var TreeNode<K, V> = null;
+        var walk = self.tree.root;
+        while walk != null {
+            // Safety: the tree invariant: `walk` is non-null, checked by the loop, so it is a live node of the tree.
+            let order = unsafe { self.compare(start, walk.key) };
+            if order.IsEqual() {
+                first = walk;
+                walk = null;
+            }
+            else if order.IsLess() {
+                first = walk;
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.left };
+            }
+            else {
+                // Safety: the tree invariant: `walk` is still that live node.
+                walk = unsafe { walk.right };
+            }
+        }
+        return TreeMapRangeIterator<K, V> { next: first, end, compare: self.compare };
+    }
+
+    /// A walk that consumes this map, smallest key first.
+    /// Takes ownership; the map is gone afterwards.
+    /// @returns a cursor that consumes the map as it goes, in key order
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#into-iterator
+    pub func IntoIterator(self) -> TreeMapIntoIterator<K, V> {
+        // Into a local first, and emptied before it goes out of scope: the receiver is a live binding until the
+        // function ends, and a map left holding the nodes would have its destructor free the very nodes the iterator
+        // was handed.
+        var map = move self;
+        let taken = TreeMapIntoIterator<K, V> {
+            tree: Tree<K, V> { root: map.tree.root, length: map.tree.length, allocator: map.tree.allocator }
+        };
+        map.tree.root = null;
+        map.tree.length = 0;
+        return move taken;
+    }
+}
+
+/// A walk over a borrowed map, smallest key first.
+/// Copies each entry out as it goes, so the map is untouched and keeps everything it holds.
+/// @typeParam K the key type
+/// @typeParam V the value type
+/// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-iterator
+pub struct TreeMapIterator<K, V> {
+    /// The node to hand back next, or null when the walk is done.
+    next: *var TreeNode<K, V>;
+}
+
+extend TreeMapIterator<K, V> {
+    /// The next entry in key order, or `none` when there are no more.
+    /// Runs in constant amortized time: every edge of the tree is crossed exactly twice across a whole walk.
+    /// @returns the next entry in key order, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-iterator-next
+    pub func Next(&var self) -> KeyValue<K, V>? {
+        let node = self.next;
+        if node == null { return none; }
+        // Safety: `node` is non-null, checked above, and a live node of the map: `Iterate` requires the map to
+        // outlive the walk untouched, so every node it reached is still linked in.
+        unsafe {
+            self.next = Tree::Successor<K, V>(node);
+            return .Some(KeyValue<K, V> { key: node.key, value: node.value });
+        }
+    }
+}
+
+/// A walk over a borrowed map that stops at a bound.
+/// @typeParam K the key type
+/// @typeParam V the value type
+/// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-range-iterator
+pub struct TreeMapRangeIterator<K, V> {
+    /// The node to hand back next, or null when the walk is done.
+    next: *var TreeNode<K, V>;
+    /// The first key the walk will not hand back.
+    end: K;
+    /// The order the map is kept in, so the walk knows where to stop.
+    compare: func(K, K) -> Ordering;
+}
+
+extend TreeMapRangeIterator<K, V> {
+    /// The next entry below the bound, or `none` once the walk reaches it.
+    /// @returns the next entry in key order, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-range-iterator-next
+    pub func Next(&var self) -> KeyValue<K, V>? {
+        let node = self.next;
+        if node == null { return none; }
+        // Safety: `node` is non-null, checked above, and a live node of the map: `Range` requires the map to outlive
+        // the walk untouched, so every node it reached is still linked in.
+        if !unsafe { self.compare(node.key, self.end) }.IsLess() {
+            self.next = null;
+            return none;
+        }
+        // Safety: `node` is still that live node of the map.
+        unsafe {
+            self.next = Tree::Successor<K, V>(node);
+            return .Some(KeyValue<K, V> { key: node.key, value: node.value });
+        }
+    }
+}
+
+/// A walk that consumes the map, smallest key first.
+/// Owns the nodes, and destroys whatever is left in them when it dies — so a walk stopped part-way destroys the
+/// rest exactly once, and nothing already handed out is destroyed twice.
+/// @typeParam K the key type
+/// @typeParam V the value type
+/// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-into-iterator
+pub struct TreeMapIntoIterator<K, V> {
+    /// What is left of the map.
+    tree: Tree<K, V>;
+}
+
+extend TreeMapIntoIterator<K, V> {
+    /// The next entry in key order, or `none` when there are no more.
+    /// Takes the smallest entry out of the tree rather than reading past it, which is what makes the entry the
+    /// caller's and leaves the destructor with one less thing to do. Each step costs a removal, so a whole walk is
+    /// linearithmic where the borrowed walk is linear — the price of handing out ownership one entry at a time.
+    /// @returns the next entry in key order, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/tree-map#tree-map-into-iterator-next
+    pub func Next(&var self) -> KeyValue<K, V>? {
+        // Safety: the tree invariant: `root` is null or a live node of the tree this iterator owns.
+        let node = unsafe { Tree::Minimum<K, V>(self.tree.root) };
+        if node == null { return none; }
+        // Safety: `node` is non-null, checked above, and `Minimum` of a live subtree is a live node of it.
+        let entry = unsafe { self.tree.Detach(node) };
+        return .Some(move entry);
+    }
+}

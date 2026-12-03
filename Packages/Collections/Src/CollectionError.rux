@@ -1,0 +1,15 @@
+// Why a collection operation could not be completed.
+// Running out of memory is not one of the reasons: every container here terminates the program when its storage
+// cannot be had, and its `Try*` operations throw the allocator's own `AllocError` instead. What is left is the one
+// failure a caller can cause and act on, an index the collection does not have. An operation that cannot fail that
+// way reports an ordinary miss as an optional or a `bool`, so a rejected index is never mistaken for a missing key.
+// One rule holds everywhere: a failure means the receiver is unchanged. Nothing here leaves a collection
+// half-modified.
+
+/// Why a collection operation could not be completed.
+/// Every case means the operation did not happen and the collection is as it was.
+/// @see https://rux-lang.dev/docs/api/collections/collection-error
+pub enum CollectionError: uint8 {
+    /// The index was not one the collection has.
+    IndexOutOfRange = 1
+}

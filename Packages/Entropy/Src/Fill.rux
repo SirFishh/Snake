@@ -1,0 +1,164 @@
+// The call a caller actually makes, and the seam that makes its failure paths testable.
+// `FillFromSource` is the system, reached directly. This is the layer above it: it splits a request larger than any
+// single call into as many calls as it takes, it zeroizes the whole buffer when any part of the request fails, and
+// it reaches the system through an interface rather than by name.
+// That last part is the point of the module. Entropy failures are the ones nobody tests: they need a kernel with no
+// generator, a process being signalled steadily, or a cryptographic provider that refuses — none of which a test
+// can arrange. So the source is an `EntropySource`, `SystemEntropy` is the one that asks the operating system, and a
+// test supplies one that fails exactly when the test wants it to. The code that handles a failure is then the same
+// code in the test and in production, which is the only way to know it works.
+
+import Entropy::{ EntropyError, FillFromSource, MaxEntropyRequest };
+import Memory::ZeroizeBlock;
+
+/// Something that can fill a buffer with unpredictable bytes.
+/// Implemented by `SystemEntropy` for the operating system's generator, and by a test for a source that fails on
+/// demand. An implementation either fills the whole buffer and succeeds, or fails with why it did not.
+/// @see https://rux-lang.dev/docs/api/entropy/entropy-source
+pub interface EntropySource {
+    /// Fills `length` bytes of `buffer` with unpredictable bytes.
+    /// `buffer` is borrowed and written; `length` is read by value. Succeeds only when every byte was written. An
+    /// implementation may write part of the buffer before failing — the caller is what guarantees nothing
+    /// partial survives.
+    /// `buffer` must be writable for `length` bytes.
+    /// @param buffer receives the bytes
+    /// @param length how many bytes to fill
+    /// @returns nothing when every byte was written, or why not
+    /// @see https://rux-lang.dev/docs/api/entropy/entropy-source#fill
+    func Fill(&var self, buffer: *var opaque, length: uint) throws EntropyError;
+}
+
+/// The operating system's generator, as an `EntropySource`.
+/// Holds nothing: the system's generator needs no handle, no seed and no shutdown. It exists so that code taking a
+/// source can be handed the real one.
+/// @see https://rux-lang.dev/docs/api/entropy/system-entropy
+pub struct SystemEntropy {
+}
+
+extend SystemEntropy {
+    /// The operating system's generator.
+    /// Takes nothing and cannot fail. Costs nothing to make, so there is no reason to keep one around rather than
+    /// making one where it is needed.
+    /// Runs in constant time and allocates nothing.
+    /// @returns the source, which holds no state of its own
+    /// @see https://rux-lang.dev/docs/api/entropy/system-entropy#new
+    pub func SystemEntropy() -> Self {
+        return Self {};
+    }
+
+}
+
+extend SystemEntropy : EntropySource {
+    /// Fills `length` bytes of `buffer` from the operating system.
+    /// Exactly `FillFromSource`, reached through the interface. Succeeds only when every byte was written.
+    /// Runs in time proportional to `length` and allocates nothing.
+    /// `buffer` must be writable for `length` bytes.
+    /// @param buffer receives the bytes
+    /// @param length how many bytes to fill
+    /// @returns nothing when every byte was written, or why not
+    /// @see https://rux-lang.dev/docs/api/entropy/system-entropy#fill
+    pub func Fill(&var self, buffer: *var opaque, length: uint) throws EntropyError {
+        // Safety: the `EntropySource` contract requires `buffer` to be writable for `length` bytes, which is exactly
+        // what `FillFromSource` asks of its caller.
+        return try unsafe { FillFromSource(buffer, length) };
+    }
+}
+
+/// Fills `length` bytes of `buffer` from `source`, in as many calls as it takes.
+/// `source` is borrowed for the call; `buffer` is borrowed and written; `length` is read by value. Succeeds only when
+/// every byte was written, and otherwise fails with what the source reported.
+/// A request larger than a single call accepts is split, so a caller need not know what that limit is. A failure
+/// part-way through a split request is a failure of the whole request: there is no state in which some of a buffer
+/// is unpredictable and the rest is not, because nothing downstream could act on the difference.
+/// Runs in time proportional to `length` and allocates nothing.
+/// Safety: `buffer` must be writable for `length` bytes. On any failure the whole buffer is zeroized, including the
+/// parts an earlier call filled successfully.
+/// @param source where the bytes come from
+/// @param buffer receives the bytes
+/// @param length how many bytes to fill
+/// @returns nothing when every byte was written, or why not
+/// @see https://rux-lang.dev/docs/api/entropy/entropy-source#fill-from
+pub unsafe func FillFrom(source: &var EntropySource, buffer: *var opaque, length: uint) throws EntropyError {
+    if length == 0 { return; }
+    if buffer == null { throw .Failed; }
+
+    var filled: uint = 0;
+    while filled < length {
+        let remaining = length - filled;
+        let take = if remaining > MaxEntropyRequest { MaxEntropyRequest } else { remaining };
+        let target = ((buffer as uint) + filled) as *var opaque;
+        try source.Fill(target, take) catch {
+            error => {
+                ZeroizeBlock(buffer, length);
+                throw error;
+            },
+        };
+        filled = filled + take;
+    }
+}
+
+/// Fills `length` bytes of `buffer` from `source`, trying again while the failure says trying again might work.
+/// `source` is borrowed for the call; `buffer` is borrowed and written; `length` and `attempts` are read by value.
+/// `attempts` is how many extra tries to make, so zero is one attempt and behaves exactly like `FillFrom`.
+/// Only a transient failure is retried — `Interrupted`, which says a signal arrived rather than that anything is
+/// wrong. A system with no source and a provider that refused are both reported at once, because repeating them
+/// would only take longer to reach the same answer.
+/// Runs in time proportional to `length` times the attempts made, and allocates nothing.
+/// Safety: `buffer` must be writable for `length` bytes. Every failed attempt zeroizes the buffer, so a failure that
+/// exhausts the attempts leaves zeros.
+/// @param source where the bytes come from
+/// @param buffer receives the bytes
+/// @param length how many bytes to fill
+/// @param attempts how many times to go back to an interrupted source before giving up
+/// @returns nothing when every byte was written, or why not — `Interrupted` after `attempts` tries
+/// @see https://rux-lang.dev/docs/api/entropy/entropy-source#fill-with-retries
+pub unsafe func FillWithRetries(source: &var EntropySource, buffer: *var opaque, length: uint, attempts: uint)
+    throws EntropyError {
+    var remaining = attempts;
+    while true {
+        try FillFrom(source, buffer, length) catch {
+            error => {
+                var reason = error;
+                if !reason.IsTransient() || remaining == 0 {
+                    throw reason;
+                }
+                remaining = remaining - 1;
+                continue;
+            },
+        };
+        return;
+    }
+}
+
+/// Fills `length` bytes of `buffer` from the operating system.
+/// `buffer` is borrowed and written; `length` is read by value. This is the call to make when there is no reason to
+/// name a source: it is `FillFrom` over `SystemEntropy`, with the same contract.
+/// Runs in time proportional to `length` and allocates nothing.
+/// Safety: `buffer` must be writable for `length` bytes. On any failure the whole buffer is zeroized.
+/// @param buffer receives the bytes
+/// @param length how many bytes to fill
+/// @returns nothing when every byte was written, or why not
+/// @see https://rux-lang.dev/docs/api/entropy/fill
+pub unsafe func Fill(buffer: *var opaque, length: uint) throws EntropyError {
+    var system = SystemEntropy();
+    let source: &var EntropySource = system;
+    return try FillFrom(source, buffer, length);
+}
+
+/// An unpredictable 64-bit value, which is what a generator wants for a seed.
+/// A failed draw scrubs its local copy before failing, so nothing of a partial draw is left behind on the stack.
+/// Runs in constant time and allocates nothing.
+/// @returns eight unpredictable bytes as a value, or why the draw failed
+/// @see https://rux-lang.dev/docs/api/entropy/next-uint64
+pub func NextUint64() -> uint64 throws EntropyError {
+    var value: uint64 = 0;
+    // Safety: `value` is a local `uint64`, so its address is writable for exactly 8 bytes.
+    try (unsafe { Fill(@value as *var opaque, 8) }) catch {
+        error => {
+            // Safety: `value` is a local `uint64`, so its address is writable for exactly 8 bytes.
+            unsafe { ZeroizeBlock(@value as *var opaque, 8); }
+            throw error;
+        },
+    };
+    return value;
+}

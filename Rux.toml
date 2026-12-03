@@ -17,3 +17,7 @@ Text = { Path = "Packages/Text"}
 Unicode = { Path = "Packages/Unicode"}
 Format = { Path = "Packages/Format"}
 Time = { Path = "Packages/Time"}
+Collections = { Path = "Packages/Collections"}
+Algorithms = { Path = "Packages/Algorithms"}
+Hash = { Path = "Packages/Hash"}
+Entropy = { Path = "Packages/Entropy"}

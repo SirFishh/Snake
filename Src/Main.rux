@@ -1,8 +1,7 @@
 import Io::{Print, PrintLine};
 import Time::{SleepFor, Duration};
-
-#Link("ucrtbase.dll", "setlocale")
-extern func SetLocale(machine: int, locale: *char8);
+import Allocator::{SystemAllocator};
+import Collections::{Vector};
 
 #Link("pdcurses.dll", "initscr")
 extern func Initscr() -> *opaque;
@@ -29,27 +28,56 @@ extern func MoveAddChar(x: uint, y: uint, ch: char32);
 #Link("pdcurses.dll", "nodelay")
 extern func NoDelay(window: *opaque, flag: bool);
 
+#Link("pdcurses.dll", "wclear")
+extern func WClear(window: *opaque);
+
 
 
 const UpdateTime = Duration::FromMilliseconds(400);
 const MapSize: int = 10;
+pub var windowShouldClose: bool = false;
+pub var moveVector: Axis = Axis{x: 1, y: 0};
+pub var isDead: bool = false;
 
-
-struct Span {
-    first: uint64;
-    last: uint64;
-}
 pub struct Axis
 {
     x: int;
     y: int;
 }
+func PlayerInput(win: *opaque)
+{
+    var key = unsafe {Getch(win)}; 
+    if key == 'd'
+    {
+        moveVector.x = 1;
+        moveVector.y = 0;
+    }
+    if key == 'a'
+    {
+        moveVector.x = -1;
+        moveVector.y = 0;
+    }
+    if key == 'w'
+    {
+        moveVector.x = 0;
+        moveVector.y = -1;
+    }
+    if key == 's'
+    {
+        moveVector.x = 0;
+        moveVector.y = 1;
+    }
+    if key == 'q'
+    {
+        windowShouldClose = true;
+    }
 
+}
 
 func Main() -> int  {
     
-    var moveVector: Axis = Axis{x: 1, y: 0};
-    var windowShouldClose: bool = false;
+    let allocator = SystemAllocator();
+    var positions = Vector<Axis>(allocator);
 
     let win: *opaque = unsafe { Initscr()};
     
@@ -64,53 +92,54 @@ func Main() -> int  {
     //Main game loop
     while(!windowShouldClose)
     {
-        //Map render
-        for y in 0..map.length {
-            for x in 0..map[y].length {
-                unsafe {MoveAddChar(x, y, '.')};
+        if !isDead
+        {
+            //Map render
+            for y in 0..map.length {
+                for x in 0..map[y].length {
+                    unsafe {MoveAddChar(x, y, '.')};
+                }
             }
         }
+        else
+        {
+            unsafe { WClear(win) };
+            unsafe { PrintW("Game over \n q - quit".data) };
+        }
+
+
         
         //Snake render
-        
-        
-        //TODO: Fix input
-        var key = unsafe {Getch(win)}; 
-        if key == 'd'
-        {
-            moveVector.x = 1;
-            moveVector.y = 0;
-        }
-        if key == 'a'
-        {
-            moveVector.x = -1;
-            moveVector.y = 0;
-        }
-        if key == 'w'
-        {
-            moveVector.x = 0;
-            moveVector.y = -1;
-        }
-        if key == 's'
-        {
-            moveVector.x = 0;
-            moveVector.y = 1;
-        }
-        if key == 'q'
-        {
-            windowShouldClose = true;
-        }
+        PlayerInput(win);
         
         snakePosX += moveVector.x;
         snakePosY += moveVector.y;
-        unsafe {MoveAddChar(snakePosY as uint, snakePosX as uint, '@')};
+
+        
+        if !isDead
+        {
+            positions.Push(Axis{x: snakePosX, y: snakePosY});
+            unsafe {MoveAddChar(snakePosY as uint, snakePosX as uint, '@')};
+        }
         unsafe {Refresh()};
+
+        
+
+        //Map board
+        if snakePosX == MapSize || snakePosX == 0 || snakePosY > MapSize || snakePosY == 0
+        {
+            isDead = true;
+        }
+
         try SleepFor(UpdateTime) catch { _ => { Print("Time Error"); }};
     }
     unsafe {Endwin()};
     
     
     PrintLine(windowShouldClose);
-    
+    let a: Axis = positions.Get(0) ?? Axis{x: 0, y: 0};
+    PrintLine("X: {}", a.x);
+    PrintLine("Y: {}", a.y);
+    PrintLine("Len: {}", positions.Length());
     return 0;
 }

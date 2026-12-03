@@ -1,0 +1,684 @@
+// A contiguous run of elements that grows as things are appended to it.
+// `Vector<T>` is the container to reach for by default. It is the stack — `Push` and `Pop` work at the end that
+// costs nothing to reach — and it is what a sequence of unknown length is built into before anything else looks at
+// it. `Array<T>` is what it becomes when the length stops changing.
+// A vector owns its storage and its elements, so copying is prohibited and it is move-only. Handing one to a function
+// requires an explicit move. Destruction destroys every element it
+// holds and then releases the block; the spare capacity past the length holds nothing and is not touched.
+// The allocator is injected at construction and kept, so a vector built from an arena disappears with the arena.
+// Capacity doubles rather than growing by a constant, which is what makes a run of appends cost an amortized
+// constant each rather than a reallocation every time. Capacity is never reduced except by `ShrinkToFit`, so a
+// vector that has been large stays cheap to refill.
+// `Push` moves its argument in rather than copying it, so a vector is how a sequence of elements that own something
+// is built: each is moved in exactly once and destroyed exactly once, when the vector is.
+// Running out of memory terminates the program, as everywhere in this package: `Push`, `Reserve` and every other
+// operation that may allocate either gets its storage or does not return. `TryPush`, `TryReserve` and `TryClone` are
+// for code that can recover; they throw the allocator's `AllocError` and leave the vector exactly as it was. An
+// operation that cannot allocate reports an ordinary miss as `none`, whether it hands back a value or a reference to
+// an element, and one given an index the vector does not have throws `IndexOutOfRange`.
+// The vector invariant, which every `Safety:` comment below leans on: `data` is null with `capacity` zero, or a block
+// from `AllocateBlock` or `ReallocateBlock` with room for `capacity` elements, and `length <= capacity` of them,
+// counting from the front, are initialized.
+
+import Allocator::{ AllocError, AllocationFailed, Allocator };
+import Core::Iterator;
+
+/// The capacity a vector takes when it first has to allocate.
+/// Four elements rather than one: the first few appends are the common case, and three reallocations to reach four
+/// elements is three more than the work is worth.
+/// @see https://rux-lang.dev/docs/api/collections/vector#minimum-vector-capacity
+pub const MinimumVectorCapacity: uint = 4;
+
+/// A growable contiguous run of elements on storage this vector owns.
+/// Move-only: it owns its elements and storage, prohibits copying, and destroys both with `~Vector`.
+/// @typeParam T the element type
+/// @see https://rux-lang.dev/docs/api/collections/vector
+pub struct Vector<T> {
+    /// The storage. Null for a vector that has not allocated yet.
+    data: *var T;
+    /// How many elements are initialized, counting from the front.
+    length: uint;
+    /// How many the storage could hold. Never below `length`.
+    capacity: uint;
+    /// Where the storage came from, and where it goes back to.
+    allocator: Allocator;
+}
+
+extend Vector<T> {
+    /// An empty vector that has not allocated anything.
+    /// `allocator` is borrowed for the call and kept. Costs nothing: a vector that is never pushed to never
+    /// allocates, which is what makes one cheap to have and to return.
+    /// Cannot fail. Runs in constant time.
+    /// @param allocator where the storage comes from
+    /// @returns an empty collection that has taken no storage yet
+    /// @see https://rux-lang.dev/docs/api/collections/vector#new
+    pub func Vector(allocator: Allocator) -> Self {
+        return Self { data: null, length: 0, capacity: 0, allocator };
+    }
+
+    /// An empty vector with room for `capacity` elements already taken.
+    /// `allocator` is borrowed for the call and kept. The vector starts empty — capacity is not length. Terminates
+    /// the program when the storage cannot be had.
+    /// @param allocator where the storage comes from
+    /// @param capacity how many elements to make room for
+    /// @returns an empty vector with room for that many elements already taken
+    /// @see https://rux-lang.dev/docs/api/collections/vector#with-capacity
+    pub func WithCapacity(allocator: Allocator, capacity: uint) -> Self {
+        var vector = Vector<T>(allocator);
+        if capacity == 0 {
+            return move vector;
+        }
+        vector.Grow(capacity);
+        return move vector;
+    }
+
+    /// A vector holding a copy of every element of `items`, in order.
+    /// `allocator` is borrowed for the call and kept; `items` is borrowed and read. Copies its elements, so a move-only
+    /// element type is built with `Push` instead. Terminates the program when the storage cannot be had.
+    /// @param allocator where the storage comes from
+    /// @param items the elements to take
+    /// @returns a vector holding a copy of those elements
+    /// @see https://rux-lang.dev/docs/api/collections/vector#from-slice
+    pub func FromSlice(allocator: Allocator, items: T[..]) -> Self {
+        var vector = Vector<T>(allocator);
+        if items.length == 0 {
+            return move vector;
+        }
+
+        vector.Grow(items.length);
+        var index: uint = 0;
+        while index < items.length {
+            // Safety: `index < items.length`, checked by the loop; the slice holds that many elements and `Grow` gave
+            // `data` room for as many.
+            unsafe { vector.data[index] = items.data[index]; }
+            index++;
+        }
+        vector.length = items.length;
+        return move vector;
+    }
+
+    /// An independent vector holding a copy of every element of this one.
+    /// `self` is borrowed and left alone. The copy takes exactly the room it needs rather than matching this one's
+    /// capacity, since the spare holds nothing worth reproducing.
+    /// Elements are copied with `=`, so the element type must be plain data that `Core::Copyable` describes; an
+    /// owning element type is rejected while compiling, at the copy. Terminates the program when the storage cannot
+    /// be had; `TryClone` reports that instead.
+    /// @returns an independent copy
+    /// @see https://rux-lang.dev/docs/api/collections/vector#clone
+    pub func Clone(&self) -> Self {
+        return Vector::FromSlice<T>(self.allocator, self.AsSlice());
+    }
+
+    /// An independent vector holding a copy of every element of this one, or why the storage could not be had.
+    /// `self` is borrowed and left alone, whether or not the copy is made. Copies exactly as `Clone` does.
+    /// @returns an independent copy, or throws the allocator's refusal
+    /// @see https://rux-lang.dev/docs/api/collections/vector#try-clone
+    pub func TryClone(&self) -> Self throws AllocError {
+        var vector = Vector<T>(self.allocator);
+        try vector.TryReserve(self.length);
+        vector.PushSlice(self.AsSlice());
+        return move vector;
+    }
+
+    /// How many elements the vector holds.
+    /// `self` is borrowed.
+    /// @returns how many elements it holds
+    /// @see https://rux-lang.dev/docs/api/collections/vector#length
+    pub func Length(&self) -> uint {
+        return self.length;
+    }
+
+    /// How many elements the storage could hold without growing.
+    /// `self` is borrowed. Never below the length, and never reduced except by `ShrinkToFit`.
+    /// @returns how many elements fit before the next growth
+    /// @see https://rux-lang.dev/docs/api/collections/vector#capacity
+    pub func Capacity(&self) -> uint {
+        return self.capacity;
+    }
+
+    /// Whether the vector holds no elements.
+    /// `self` is borrowed. A vector with capacity and no elements is empty: capacity is not length.
+    /// @returns whether it holds nothing
+    /// @see https://rux-lang.dev/docs/api/collections/vector#is-empty
+    pub func IsEmpty(&self) -> bool {
+        return self.length == 0;
+    }
+
+    // Grows the storage to hold at least `required` elements, leaving a vector that is already large enough alone.
+    // Internal: `Reserve` is the public way to ask for room, because it counts from the current length rather than
+    // from zero, which is what a caller about to append that many actually means.
+    func TryGrow(&var self, required: uint) throws AllocError {
+        if required <= self.capacity { return; }
+
+        let capacity = try GrowCapacity(self.capacity, required, MinimumVectorCapacity, sizeof(T));
+
+        // Into a local first. A failed reallocation leaves the original block valid and the vector's own, so writing
+        // the result straight into the field would drop the only pointer to the elements on failure.
+        let resized = try if self.data == null {
+            TryAllocateBlock<T>(self.allocator, capacity)
+        } else {
+            TryReallocateBlock<T>(self.allocator, self.data, self.capacity, capacity)
+        };
+
+        self.data = resized;
+        self.capacity = capacity;
+    }
+
+    // `TryGrow`, terminating the program when the storage cannot be had.
+    func Grow(&var self, required: uint) {
+        try self.TryGrow(required) catch { error => AllocationFailed(error) };
+    }
+
+    /// Makes room for `additional` more elements on top of those already present.
+    /// `self` is borrowed mutably; the length does not change. Capacity only grows here; `ShrinkToFit` is what hands
+    /// it back. Terminates the program when the storage cannot be had, including when the current length plus
+    /// `additional` cannot be represented; `TryReserve` reports both instead.
+    /// @param additional how many more elements to make room for
+    /// @see https://rux-lang.dev/docs/api/collections/vector#reserve
+    pub func Reserve(&var self, additional: uint) {
+        try self.TryReserve(additional) catch { error => AllocationFailed(error) };
+    }
+
+    /// Makes room for `additional` more elements on top of those already present, or throws why it could not.
+    /// `self` is borrowed mutably; the length does not change. A failure leaves the vector exactly as it was.
+    /// Throws `Unsupported` when the current length plus `additional` cannot be represented, which is what turns a
+    /// `TryReserve(uint::Max)` on a non-empty vector into a reported error rather than a silently tiny capacity, and
+    /// otherwise whatever the allocator refused with.
+    /// @param additional how many more elements to make room for
+    /// @returns nothing, or throws the allocator's refusal
+    /// @see https://rux-lang.dev/docs/api/collections/vector#try-reserve
+    pub func TryReserve(&var self, additional: uint) throws AllocError {
+        try self.TryGrow(AddLength(self.length, additional));
+    }
+
+    /// Releases the capacity past the length.
+    /// `self` is borrowed mutably. A vector with nothing in it gives up its storage entirely and becomes as cheap as
+    /// a new one. Terminates the program when the allocator refuses to move the elements into the smaller block.
+    /// @see https://rux-lang.dev/docs/api/collections/vector#shrink-to-fit
+    pub func ShrinkToFit(&var self) {
+        if self.capacity == self.length { return; }
+        if self.length == 0 {
+            if self.data != null {
+                ReleaseBlock<T>(self.allocator, self.data, self.capacity);
+                self.data = null;
+                self.capacity = 0;
+            }
+            return;
+        }
+
+        let resized = ReallocateBlock<T>(self.allocator, self.data, self.capacity, self.length);
+        self.data = resized;
+        self.capacity = self.length;
+    }
+
+    /// Destroys every element, keeping the storage.
+    /// `self` is borrowed mutably. The vector is empty afterwards and can be refilled without allocating again.
+    /// Runs in time proportional to the length.
+    /// @see https://rux-lang.dev/docs/api/collections/vector#clear
+    pub func Clear(&var self) {
+        self.Truncate(0);
+    }
+
+    /// Destroys the elements past `length`, keeping the storage.
+    /// `self` is borrowed mutably. A `length` at or past the current one changes nothing, so this never grows.
+    /// This is the other half of the `Rux/Algorithms` seam: `Unique`, `RemoveWhere`, `RemoveValue` and `Partition`
+    /// compact survivors toward the front and report the surviving length without resizing anything, and this is how
+    /// a vector is told about it.
+    /// Runs in time proportional to how many elements go.
+    /// @param length how many elements
+    /// @see https://rux-lang.dev/docs/api/collections/vector#truncate
+    pub func Truncate(&var self, length: uint) {
+        if length >= self.length { return; }
+        var index = length;
+        while index < self.length {
+            // Moving each element into a local destroys it when the local's life ends — the same mechanism `Array`
+            // uses, and the only one a container has for an element it does not know is droppable.
+            // Safety: the vector invariant: `index < self.length`, checked by the loop, so the element is
+            // initialized; each is moved out once, and the length drops below all of them right after.
+            unsafe { let taken = move self.data[index]; }
+            index++;
+        }
+        self.length = length;
+    }
+
+    /// Destroys every element and releases the storage.
+    /// Runs when the vector's life ends. The spare capacity past the length holds nothing and is not touched; the
+    /// elements go first and the block second, since an element destroyed after its storage was released would be
+    /// read from freed memory.
+    /// @see https://rux-lang.dev/docs/api/collections/vector#destructor
+    func ~Vector(&var self) {
+        self.Truncate(0);
+        if self.data != null {
+            ReleaseBlock<T>(self.allocator, self.data, self.capacity);
+            self.data = null;
+            self.capacity = 0;
+        }
+    }
+
+    /// Appends one element, growing the storage when it is full.
+    /// `self` is borrowed mutably; `value` is read by value and moved into the vector. Terminates the program when
+    /// the storage cannot grow; `TryPush` reports that instead.
+    /// Amortized constant time: the doubling is what spreads the cost of growing across the appends that caused it.
+    /// @param value the value to act on
+    /// @see https://rux-lang.dev/docs/api/collections/vector#push
+    pub func Push(&var self, value: T) {
+        try self.TryPush(move value) catch { error => AllocationFailed(error) };
+    }
+
+    /// Appends one element, growing the storage when it is full, or throws why the storage could not grow.
+    /// `self` is borrowed mutably; `value` is read by value and moved into the vector. A failure leaves the vector
+    /// exactly as it was, and `value` is then destroyed here.
+    /// Amortized constant time, as `Push` is.
+    /// @param value the value to act on
+    /// @returns nothing, or throws the allocator's refusal
+    /// @see https://rux-lang.dev/docs/api/collections/vector#try-push
+    pub func TryPush(&var self, value: T) throws AllocError {
+        if self.length == self.capacity {
+            try self.TryGrow(AddLength(self.length, 1));
+        }
+        // Safety: the vector invariant: `length < capacity` now, checked or grown above, so the slot is allocated and
+        // holds nothing yet.
+        unsafe { self.data[self.length] = move value; }
+        self.length = self.length + 1;
+    }
+
+    /// Appends a copy of every element of `items`, in order.
+    /// `self` is borrowed mutably; `items` is borrowed and read. Room for all of them is taken first, so this either
+    /// appends every element or terminates the program before appending any.
+    /// @param items the elements to take
+    /// @see https://rux-lang.dev/docs/api/collections/vector#push-slice
+    pub func PushSlice(&var self, items: T[..]) {
+        if items.length == 0 { return; }
+        self.Reserve(items.length);
+        var index: uint = 0;
+        while index < items.length {
+            // Safety: `index < items.length`, checked by the loop, so the slice holds an element there, and `Reserve`
+            // made room for `length + items.length` elements.
+            unsafe { self.data[self.length + index] = items.data[index]; }
+            index++;
+        }
+        self.length = self.length + items.length;
+    }
+
+    /// Takes the last element out of the vector.
+    /// `self` is borrowed mutably; the element is moved out rather than copied, so this is how an element that owns
+    /// something leaves a vector without being destroyed. Reports `none` and changes nothing when the vector is empty.
+    /// The storage is kept, so a vector emptied this way costs nothing to refill.
+    /// @returns the removed element, or `none` when the vector is empty
+    /// @see https://rux-lang.dev/docs/api/collections/vector#pop
+    pub func Pop(&var self) -> T? {
+        if self.length == 0 { return none; }
+        self.length = self.length - 1;
+        // Safety: the vector invariant: the element at the old last index is initialized, and it is now outside
+        // `length`, so nothing destroys it again once it is moved out.
+        let removed = unsafe { move self.data[self.length] };
+        return .Some(move removed);
+    }
+
+    /// The element at `index`, or `none` when there is no such index.
+    /// `self` is borrowed; the element is returned by copy.
+    /// @param index which one, counting from zero
+    /// @returns a copy of the element, or `none` when the index is out of range
+    /// @see https://rux-lang.dev/docs/api/collections/vector#get
+    pub func Get(&self, index: uint) -> T? {
+        if index >= self.length { return none; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized.
+        return .Some(unsafe { self.data[index] });
+    }
+
+    /// The element at `index`, borrowed where it sits, or `none` when there is no such index.
+    /// `self` stays borrowed while the reference is in use, so the vector cannot grow, shrink, or be destroyed under
+    /// it.
+    /// @param index which one, counting from zero
+    /// @returns a reference to the element, or `none` when the index is out of range
+    /// @see https://rux-lang.dev/docs/api/collections/vector#at
+    pub func At(&self, index: uint) -> &T? {
+        if index >= self.length { return none; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized.
+        unsafe { return self.data[index]; }
+    }
+
+    /// The element at `index`, borrowed to be written where it sits, or `none` when there is no such index.
+    /// `self` stays borrowed exclusively while the reference is in use.
+    /// @param index which one, counting from zero
+    /// @returns a writable reference to the element, or `none` when the index is out of range
+    /// @see https://rux-lang.dev/docs/api/collections/vector#at-mutable
+    pub func AtMutable(&var self, index: uint) -> &var T? {
+        if index >= self.length { return none; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized.
+        unsafe { return self.data[index]; }
+    }
+
+    /// Replaces the element at `index` with `value`, destroying the element that was there.
+    /// `self` is borrowed mutably; `value` is moved in. The old element is destroyed once the new one is in place,
+    /// so an element that owns something is released rather than leaked; `Replace` hands it back instead. Reports
+    /// `IndexOutOfRange` and changes nothing when there is no such index, and `value` is then destroyed here.
+    /// @param index which one, counting from zero
+    /// @param value the element to store
+    /// @returns nothing when the element was written, or `IndexOutOfRange`
+    /// @see https://rux-lang.dev/docs/api/collections/vector#set
+    pub func Set(&var self, index: uint, value: T) throws CollectionError {
+        if index >= self.length { throw .IndexOutOfRange; }
+        // Moved into a local, the old element is destroyed when the local's life ends, after the new one is stored.
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized; the
+        // slot emptied by the move is refilled at once.
+        unsafe {
+            let previous = move self.data[index];
+            self.data[index] = move value;
+        }
+        return;
+    }
+
+    /// Replaces the element at `index` with `value` and hands back the element that was there.
+    /// `self` is borrowed mutably; `value` is moved in and the old element is moved out to the caller rather than
+    /// destroyed. Reports `IndexOutOfRange` and changes nothing when there is no such index, and `value` is then
+    /// destroyed here.
+    /// @param index which one, counting from zero
+    /// @param value the element to store
+    /// @returns the element that was at `index`, or `IndexOutOfRange`
+    /// @see https://rux-lang.dev/docs/api/collections/vector#replace
+    pub func Replace(&var self, index: uint, value: T) -> T throws CollectionError {
+        if index >= self.length { throw .IndexOutOfRange; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized; the
+        // slot emptied by the move is refilled at once.
+        unsafe {
+            let previous = move self.data[index];
+            self.data[index] = move value;
+            return move previous;
+        }
+    }
+
+    /// The initialized elements as a borrowed read-only view.
+    /// `self` is borrowed. Never the spare capacity, which holds nothing.
+    /// The view is valid until the vector grows, shrinks, or is destroyed.
+    /// @returns the elements, borrowed
+    /// @see https://rux-lang.dev/docs/api/collections/vector#as-slice
+    pub func AsSlice(&self) -> T[..] {
+        // Safety: the vector invariant: the first `length` elements of `data` are initialized.
+        return unsafe { (self.data)[..self.length] };
+    }
+
+    /// The initialized elements as a borrowed writable view.
+    /// `self` is borrowed mutably. Never the spare capacity.
+    /// The view is valid until the vector grows, shrinks, or is destroyed.
+    /// @returns the elements, borrowed for writing
+    /// @see https://rux-lang.dev/docs/api/collections/vector#as-mutable-slice
+    pub func AsMutableSlice(&var self) -> var T[..] {
+        // Safety: the vector invariant: the first `length` elements of `data` are initialized.
+        return unsafe { (self.data)[..self.length] };
+    }
+
+    /// An iterator over the elements, by copy.
+    /// `self` is borrowed and must outlive the iterator. This is the method a `for` loop finds.
+    /// The vector must not grow or shrink while the iterator is alive.
+    /// @returns a cursor yielding copies of the elements
+    /// @see https://rux-lang.dev/docs/api/collections/vector#iterate
+    pub func Iterate(&self) -> ValueIterator<T> {
+        return ValueIterator<T>(self.AsSlice());
+    }
+
+    /// An iterator over pointers to the elements.
+    /// `self` is borrowed and must outlive the iterator.
+    /// @returns a cursor yielding the elements' addresses
+    /// @see https://rux-lang.dev/docs/api/collections/vector#references
+    pub func References(&self) -> ReferenceIterator<T> {
+        return ReferenceIterator<T>(self.AsSlice());
+    }
+
+    /// An iterator over writable pointers to initialized elements, without copying them.
+    /// The vector's storage must outlive the iterator and every yielded pointer. Do not grow, shrink, destroy, or
+    /// move the vector while any of them is in use, and coordinate aliases that access the same elements.
+    /// @returns a cursor yielding writable element addresses
+    /// @see https://rux-lang.dev/docs/api/collections/vector#mutable-references
+    pub func MutableReferences(&var self) -> MutableReferenceIterator<T> {
+        return MutableReferenceIterator<T>(self.AsMutableSlice());
+    }
+
+    /// Inserts `value` at `index`, moving everything from there on one place along.
+    /// `self` is borrowed mutably; `value` is moved in. An `index` equal to the length appends, which is what makes
+    /// the rejection above it a boundary rather than a blanket refusal; anything past that reports
+    /// `IndexOutOfRange` and changes nothing.
+    /// Terminates the program when the storage cannot grow.
+    /// Runs in time proportional to how many elements follow the insertion point.
+    /// @param index which one, counting from zero
+    /// @param value the value to act on
+    /// @returns nothing when the element was inserted, or `IndexOutOfRange`
+    /// @see https://rux-lang.dev/docs/api/collections/vector#insert
+    pub func Insert(&var self, index: uint, value: T) throws CollectionError {
+        if index > self.length { throw .IndexOutOfRange; }
+        if index == self.length {
+            self.Push(move value);
+            return;
+        }
+
+        self.Reserve(1);
+        // Backwards, so each element is read before the one that overwrites it.
+        var position = self.length;
+        while position > index {
+            // Safety: the vector invariant: `position <= self.length < capacity` after `Reserve(1)`, so both slots
+            // are allocated and `position - 1` holds an initialized element, moved one place along.
+            unsafe { self.data[position] = move self.data[position - 1]; }
+            position = position - 1;
+        }
+        // Safety: `index < self.length`, checked above, and its element has just moved one place along.
+        unsafe { self.data[index] = move value; }
+        self.length = self.length + 1;
+        return;
+    }
+
+    /// Takes the element at `index` out, moving everything after it one place back.
+    /// `self` is borrowed mutably. The element is moved out and handed to the caller rather than destroyed, so an
+    /// element that owns something leaves intact. Reports `none` and changes nothing when there is no such index.
+    /// Order is preserved, which is what separates this from `SwapRemoveAt`. Runs in time proportional to how many
+    /// elements follow the one removed.
+    /// @param index which one, counting from zero
+    /// @returns the element removed, or `none` when the index is out of range
+    /// @see https://rux-lang.dev/docs/api/collections/vector#remove-at
+    pub func RemoveAt(&var self, index: uint) -> T? {
+        if index >= self.length { return none; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized.
+        let removed = unsafe { move self.data[index] };
+        var position = index;
+        while position + 1 < self.length {
+            // Safety: the vector invariant: `position + 1 < self.length`, checked by the loop, so the element there
+            // is initialized; it moves back into the slot emptied by the previous move.
+            unsafe { self.data[position] = move self.data[position + 1]; }
+            position = position + 1;
+        }
+        self.length = self.length - 1;
+        return .Some(move removed);
+    }
+
+    /// Takes the element at `index` out and moves the last one into its place.
+    /// `self` is borrowed mutably. The element is moved out and handed to the caller. Reports `none` and changes
+    /// nothing when there is no such index.
+    /// Order is *not* preserved — whatever was last now sits where the removed element was — and that is the whole
+    /// point: this is constant time where `RemoveAt` is linear, and for a sequence nobody is reading in order the
+    /// difference is free.
+    /// @param index which one, counting from zero
+    /// @returns the element removed, or `none` when the index is out of range
+    /// @see https://rux-lang.dev/docs/api/collections/vector#swap-remove-at
+    pub func SwapRemoveAt(&var self, index: uint) -> T? {
+        if index >= self.length { return none; }
+        // Safety: the vector invariant: `index < self.length`, checked above, so the element is initialized.
+        let removed = unsafe { move self.data[index] };
+        let last = self.length - 1;
+        if index != last {
+            // Safety: the vector invariant: `last` is the final initialized element, moved into the slot emptied
+            // above.
+            unsafe { self.data[index] = move self.data[last]; }
+        }
+        self.length = last;
+        return .Some(move removed);
+    }
+
+    /// The first element, borrowed where it sits, or `none` for an empty vector.
+    /// `self` stays borrowed while the reference is in use.
+    /// @returns a reference to the first element, or `none` when empty
+    /// @see https://rux-lang.dev/docs/api/collections/vector#first
+    pub func First(&self) -> &T? {
+        return self.At(0);
+    }
+
+    /// The last element, borrowed where it sits, or `none` for an empty vector.
+    /// `self` stays borrowed while the reference is in use.
+    /// @returns a reference to the last element, or `none` when empty
+    /// @see https://rux-lang.dev/docs/api/collections/vector#last
+    pub func Last(&self) -> &T? {
+        if self.length == 0 { return none; }
+        return self.At(self.length - 1);
+    }
+
+    /// A borrowed read-only view of `count` elements starting at `start`.
+    /// `self` is borrowed. A `start` at or past the length gives an empty view, and a `count` running past the end is
+    /// clamped, so the result never covers storage the vector does not hold.
+    /// The view is valid until the vector grows, shrinks, or is destroyed.
+    /// @param start the first element, inclusive
+    /// @param count how many elements
+    /// @returns that run of elements, borrowed; empty when the range is out of bounds
+    /// @see https://rux-lang.dev/docs/api/collections/vector#slice
+    pub func Slice(&self, start: uint, count: uint) -> T[..] {
+        if start >= self.length || count == 0 { return []; }
+        var taken = count;
+        let available = self.length - start;
+        if taken > available {
+            taken = available;
+        }
+        // Safety: the vector invariant: `start < self.length`, checked above, and `taken` is clamped to the
+        // initialized elements from there.
+        return unsafe { (@self.data[start])[..taken] };
+    }
+
+    /// A borrowed writable view of `count` elements starting at `start`.
+    /// `self` is borrowed mutably. Clamped exactly as `Slice` is.
+    /// The view is valid until the vector grows, shrinks, or is destroyed.
+    /// @param start the first element, inclusive
+    /// @param count how many elements
+    /// @returns that run borrowed for writing; empty when the range is out of bounds
+    /// @see https://rux-lang.dev/docs/api/collections/vector#mutable-slice-of
+    pub func MutableSliceOf(&var self, start: uint, count: uint) -> var T[..] {
+        if start >= self.length || count == 0 { return []; }
+        var taken = count;
+        let available = self.length - start;
+        if taken > available {
+            taken = available;
+        }
+        // Safety: the vector invariant: `start < self.length`, checked above, and `taken` is clamped to the
+        // initialized elements from there.
+        return unsafe { (@self.data[start])[..taken] };
+    }
+
+    /// Takes the vector apart into an iterator over its elements.
+    /// Consumes the vector: it is moved into the iterator, and the storage goes with it, so nothing is copied and
+    /// nothing is reallocated. Each element comes out by value, which is how one that owns something leaves.
+    /// Whatever is not taken is destroyed when the iterator's life ends.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @returns a cursor that consumes the vector as it goes
+    /// @see https://rux-lang.dev/docs/api/collections/vector#into-iterator
+    pub func IntoIterator(self) -> VectorIntoIterator<T> {
+        // Into a local first, and emptied before it goes out of scope. The receiver is a live binding until the
+        // function ends, so a vector left holding the pointer would have its destructor release the very storage the
+        // iterator was just handed.
+        var vector = move self;
+        let taken = VectorIntoIterator<T> {
+            data: vector.data,
+            length: vector.length,
+            capacity: vector.capacity,
+            position: 0,
+            allocator: vector.allocator
+        };
+        vector.data = null;
+        vector.length = 0;
+        vector.capacity = 0;
+        return move taken;
+    }
+
+    /// Copies the elements into a fixed-length array.
+    /// `self` is borrowed and keeps its own storage, so both are released independently. Copies its elements, so this
+    /// is for element types where copying means what it says — `IntoArray` is what moves them. Terminates the
+    /// program when the storage cannot be had.
+    /// @returns an array holding a copy of the elements
+    /// @see https://rux-lang.dev/docs/api/collections/vector#to-array
+    pub func ToArray(&self) -> Array<T> {
+        return Array::FromSlice<T>(self.allocator, self.AsSlice());
+    }
+
+    /// Hands the storage itself to a fixed-length array, copying nothing.
+    /// Consumes the vector. The spare capacity is trimmed first, and the trim has to succeed: an array releases its
+    /// block with the layout of its length, so a block still carrying spare capacity would be given back under a layout
+    /// it was not taken with. A trim the allocator refuses terminates the program, as `ShrinkToFit` does; it is close
+    /// to impossible, since it asks for less than the block already holds.
+    /// @returns an array taking the vector's storage rather than copying it
+    /// @see https://rux-lang.dev/docs/api/collections/vector#into-array
+    pub func IntoArray(self) -> Array<T> {
+        var vector = move self;
+        vector.ShrinkToFit();
+
+        let taken = Array<T> { data: vector.data, length: vector.length, allocator: vector.allocator };
+        vector.data = null;
+        vector.length = 0;
+        vector.capacity = 0;
+        return move taken;
+    }
+}
+
+/// An iterator that takes a vector apart, yielding each element by value.
+/// Move-only: it owns the storage the vector owned, prohibits copying, and destroys it with `~VectorIntoIterator`.
+/// This is how a vector of elements that
+/// own something is emptied into somewhere else — each element is moved out rather than copied, and whatever is
+/// left when the iterator's life ends is destroyed with it.
+/// @typeParam T the element type
+/// @see https://rux-lang.dev/docs/api/collections/vector#vector-into-iterator
+pub struct VectorIntoIterator<T> {
+    /// The storage taken from the vector.
+    data: *var T;
+    /// How many elements it holds.
+    length: uint;
+    /// How many the storage could hold, kept so the block is released with the layout it was taken under.
+    capacity: uint;
+    /// How many have been yielded.
+    position: uint;
+    /// Where the storage goes back to.
+    allocator: Allocator;
+}
+
+extend VectorIntoIterator<T> {
+    /// Destroys whatever was not yielded and releases the storage.
+    /// Runs when the iterator's life ends. Everything already yielded belongs to whoever took it and is not touched
+    /// here, which is what makes stopping part-way through safe.
+    /// @see https://rux-lang.dev/docs/api/collections/vector#vector-into-iterator-destructor
+    func ~VectorIntoIterator(&var self) {
+        var index = self.position;
+        while index < self.length {
+            // Safety: the vector invariant carried over from the vector: elements from `position` to `length` are
+            // initialized and not yet yielded; each is moved out once, and the block is released right after.
+            unsafe { let taken = move self.data[index]; }
+            index++;
+        }
+        if self.data != null {
+            ReleaseBlock<T>(self.allocator, self.data, self.capacity);
+            self.data = null;
+        }
+        self.length = 0;
+        self.position = 0;
+    }
+}
+
+extend VectorIntoIterator<T> : Iterator {
+    /// The next element, moved out, or `none` once every element has been yielded.
+    /// `self` is borrowed mutably and advanced. The element is moved rather than copied, so it is the caller's to
+    /// keep or destroy; an exhausted iterator keeps reporting `none`.
+    /// Cannot fail. Runs in constant time and allocates nothing.
+    /// @returns the next element, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/vector#vector-into-iterator-next
+    pub func Next(&var self) -> T? {
+        if self.position >= self.length { return none; }
+        // Safety: the vector invariant carried over from the vector: `position < length`, checked above, so the
+        // element is initialized and not yet yielded; `position` moves past it at once.
+        unsafe {
+            let taken = move self.data[self.position];
+            self.position = self.position + 1;
+            return .Some(move taken);
+        }
+    }
+}

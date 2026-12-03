@@ -1,0 +1,522 @@
+// A set of distinct values, in no particular order, with constant expected time for everything.
+// The same `Table` kernel as `HashMap`, with nothing stored alongside each key. A set is a map whose values carry no
+// information, and saying so in the type rather than duplicating the probing is what keeps the two in step: a fix to
+// the displacement or the deletion is a fix to both.
+// The hash and equality are supplied for the same reason they are there, and the seed is drawn the same way.
+// A set owns its elements, so it prohibits copying and is move-only.
+// Running out of memory terminates the program, as everywhere in this package, and so does a run of elements
+// colliding so badly that no table could place them.
+
+import Allocator::{ AllocError, AllocationFailed, Allocator };
+import Core::Iterator;
+
+/// A hash table of distinct values.
+/// Move-only: it owns its elements and its storage.
+/// @typeParam T the element type
+/// @see https://rux-lang.dev/docs/api/collections/hash-set
+pub struct HashSet<T> {
+    /// The slots and the elements. The value side carries nothing, which is what makes this a set.
+    table: Table<T, ()>;
+    /// What an element's hash is, given the table's seed.
+    hash: func(T, uint64, uint64) -> uint64;
+    /// Whether two elements are the same element.
+    equals: func(T, T) -> bool;
+}
+
+extend HashSet<T> {
+    /// An empty set that has not allocated anything, with a seed drawn from the operating system.
+    /// @param allocator where the storage comes from
+    /// @param hash how a key is hashed, taking the key and the two seed words
+    /// @param equals whether two elements are the same
+    /// @returns an empty collection that has taken no storage yet
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#new
+    pub func HashSet(allocator: Allocator, hash: func(T, uint64, uint64) -> uint64,
+                 equals: func(T, T) -> bool) -> Self {
+        return HashSet::WithSeed<T>(allocator, TableSeed::Random(), hash, equals);
+    }
+
+    /// An empty set that has not allocated anything, hashing with `seed`.
+    /// @param allocator where the storage comes from
+    /// @param seed the two words that key the hash, which decide the iteration order
+    /// @param hash how a key is hashed, taking the key and the two seed words
+    /// @param equals whether two elements are the same
+    /// @returns an empty set keyed with that seed
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#with-seed
+    pub func WithSeed(allocator: Allocator, seed: TableSeed, hash: func(T, uint64, uint64) -> uint64,
+                  equals: func(T, T) -> bool) -> Self {
+        return Self { table: Table<T, ()>(allocator, seed), hash, equals };
+    }
+
+    /// An empty set with room for `capacity` elements already taken.
+    /// @param allocator where the storage comes from
+    /// @param capacity how many elements to make room for
+    /// @param hash how a key is hashed, taking the key and the two seed words
+    /// @param equals whether two elements are the same
+    /// @returns an empty set with room for that many elements already taken
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#with-capacity
+    pub func WithCapacity(allocator: Allocator, capacity: uint, hash: func(T, uint64, uint64) -> uint64,
+                      equals: func(T, T) -> bool) -> Self {
+        var set = HashSet<T>(allocator, hash, equals);
+        set.Reserve(capacity);
+        return move set;
+    }
+
+    /// How many elements the set holds.
+    /// @returns how many elements it holds
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#length
+    pub func Length(&self) -> uint {
+        return self.table.Length();
+    }
+
+    /// How many slots the table has.
+    /// @returns how many elements fit before the next growth
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#capacity
+    pub func Capacity(&self) -> uint {
+        return self.table.Capacity();
+    }
+
+    /// Whether the set holds no elements.
+    /// @returns whether it holds nothing
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#is-empty
+    pub func IsEmpty(&self) -> bool {
+        return self.table.IsEmpty();
+    }
+
+    /// Whether `value` is in the set.
+    /// `self` is borrowed; `value` is read by value.
+    /// Runs in constant expected time and allocates nothing.
+    /// @param value the value to act on
+    /// @returns whether the value is present
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#contains
+    pub func Contains(&self, value: T) -> bool {
+        return self.table.Find(value, self.hash, self.equals) != none;
+    }
+
+    /// Adds `value` to the set, reporting whether it was not already there.
+    /// `self` is borrowed mutably; `value` is moved in when it is added and destroyed when it was already present --
+    /// a set holds one of each, and the one it already had is the one it keeps.
+    /// Terminates the program when the table cannot grow.
+    /// @param value the value to act on
+    /// @returns whether the value was new rather than already present
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#insert
+    pub func Insert(&var self, value: T) -> bool {
+        let hashed = self.hash(value, self.table.seed.low, self.table.seed.high);
+        if self.table.FindHashed(value, hashed, self.equals) != none { return false; }
+
+        self.table.EnsureRoom(self.hash);
+        // The table has room and the probe can still run past what a distance byte holds, when the elements collide
+        // badly enough that a larger table would spread the same collisions over more slots.
+        // Safety: `EnsureRoom` returned, so the capacity is nonzero.
+        if unsafe { self.table.PlaceHashed(move value, (), hashed) } == none {
+            AllocationFailed(AllocError::Unsupported);
+        }
+        return true;
+    }
+
+    /// Takes `value` out of the set and hands it back.
+    /// `self` is borrowed mutably. The element is moved out rather than destroyed, so one that owns something leaves
+    /// intact. Reports `none` when the set did not have it.
+    /// @param value the value to act on
+    /// @returns the value that was stored, or `none` when it was absent
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#remove
+    pub func Remove(&var self, value: T) -> T? {
+        let slot = self.table.Find(value, self.hash, self.equals) ?? return none;
+        // Safety: the table invariant: `Find` names only an occupied slot below the capacity, so its key is
+        // initialized; it is moved out before `Vacate` closes the slot.
+        unsafe {
+            let taken = move self.table.keys[slot];
+            self.table.Vacate(slot);
+            return .Some(move taken);
+        }
+    }
+
+    /// Makes room for `additional` more elements on top of those already present.
+    /// Terminates the program when the storage cannot be had.
+    /// @param additional how many more elements to make room for
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#reserve
+    pub func Reserve(&var self, additional: uint) {
+        self.table.Reserve(additional, self.hash);
+    }
+
+    /// Releases the capacity the element count does not need.
+    /// Terminates the program when the allocator refuses the smaller table.
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#shrink-to-fit
+    pub func ShrinkToFit(&var self) {
+        self.table.ShrinkToFit(self.hash);
+    }
+
+    /// Destroys every element, keeping the storage.
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#clear
+    pub func Clear(&var self) {
+        self.table.Clear();
+    }
+
+    /// The element in the next occupied slot at or after `cursor`, by copy, or `none` at the end.
+    /// `self` is borrowed; `cursor` is advanced past whatever is reported. The order is the table's, which is the
+    /// seed's and not the insertion's, and nothing may be inserted or removed while a walk is in progress.
+    /// @param cursor the position to resume from, advanced past what was read
+    /// @returns the next element, or `none` once every slot has been looked at
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#next-element
+    pub func NextElement(&self, cursor: &var uint) -> T? {
+        var index: uint = cursor;
+        while index < self.table.Capacity() {
+            if self.table.IsOccupied(index) {
+                cursor = index + 1;
+                // Safety: by the table invariant the slot, occupied and below the capacity, holds a key.
+                return .Some(unsafe { self.table.keys[index] });
+            }
+            index++;
+        }
+        cursor = index;
+        return none;
+    }
+
+    /// An iterator over the elements, by copy.
+    /// `self` is borrowed and must outlive the iterator. This is the method a `for` loop finds. The order is the
+    /// table's, which is the seed's.
+    /// Nothing may be inserted or removed while the iterator is alive.
+    /// @returns a cursor over the elements, in an order the seed decides
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#iterate
+    pub func Iterate(&self) -> HashSetIterator<T> {
+        return HashSetIterator<T> {
+            keys: self.table.keys,
+            states: self.table.states,
+            capacity: self.table.capacity,
+            cursor: 0
+        };
+    }
+
+    /// Takes the set apart into an iterator over its elements.
+    /// Consumes the set: it is moved into the iterator, and the storage goes with it. Whatever is not taken is
+    /// destroyed when the iterator's life ends.
+    /// @returns a cursor that consumes the set as it goes
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#into-iterator
+    pub func IntoIterator(self) -> HashSetIntoIterator<T> {
+        var set = move self;
+        let taken = HashSetIntoIterator<T> {
+            table: Table<T, ()> {
+                keys: set.table.keys,
+                values: set.table.values,
+                states: set.table.states,
+                tags: set.table.tags,
+                length: set.table.length,
+                capacity: set.table.capacity,
+                seed: set.table.seed,
+                allocator: set.table.allocator
+            },
+            cursor: 0
+        };
+        set.table.keys = null;
+        set.table.values = null;
+        set.table.states = null;
+        set.table.tags = null;
+        set.table.length = 0;
+        set.table.capacity = 0;
+        return move taken;
+    }
+
+    /// Whether every element of this set is also in `other`.
+    /// Both are borrowed. A set is a subset of itself, and the empty set is a subset of everything — there is no
+    /// element of it to be missing.
+    /// `other` is asked about each of this set's elements, so it decides identity: two sets with different hashes
+    /// for the same values would disagree, which is a caller error rather than something checkable here.
+    /// Allocates nothing. Runs in time proportional to this set's size.
+    /// @param other the collection to compare or combine with
+    /// @returns whether every element of this set is in `other`
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#is-subset-of
+    pub func IsSubsetOf(&self, other: &Self) -> bool {
+        if self.Length() > other.Length() { return false; }
+        var walker = self.Iterate();
+        var walking = true;
+        while walking {
+            match walker.Next() {
+                .Some(value) => {
+                    if !other.Contains(value) { return false; }
+                },
+                none => {
+                    walking = false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether every element of `other` is also in this set.
+    /// Both are borrowed. The mirror of `IsSubsetOf`, which is what it calls.
+    /// @param other the collection to compare or combine with
+    /// @returns whether every element of `other` is in this set
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#is-superset-of
+    pub func IsSupersetOf(&self, other: &Self) -> bool {
+        return other.IsSubsetOf(self);
+    }
+
+    /// Whether the two sets have no element in common.
+    /// Both are borrowed. Two empty sets are disjoint, and so is any set with an empty one.
+    /// Walks the smaller of the two, since an element of either that is in both would be found from whichever side
+    /// it is looked for.
+    /// Allocates nothing.
+    /// @param other the collection to compare or combine with
+    /// @returns whether the two share no element
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#is-disjoint-from
+    pub func IsDisjointFrom(&self, other: &Self) -> bool {
+        if self.Length() > other.Length() { return other.IsDisjointFrom(self); }
+        if self.Length() == 0 { return true; }
+        var walker = self.Iterate();
+        var walking = true;
+        while walking {
+            match walker.Next() {
+                .Some(value) => {
+                    if other.Contains(value) { return false; }
+                },
+                none => {
+                    walking = false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether the two sets hold exactly the same elements.
+    /// Both are borrowed. Equal sizes and one containment, which together are containment both ways.
+    /// @param other the collection to compare or combine with
+    /// @returns whether both hold exactly the same elements
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#equals
+    pub func Equals(&self, other: &Self) -> bool {
+        return self.Length() == other.Length() && self.IsSubsetOf(other);
+    }
+
+    /// Adds every element of `other` that this set does not already have.
+    /// `self` is borrowed mutably; `other` is borrowed and left alone. Elements are copied out of `other`, which is
+    /// what makes this usable only where copying an element means what it says.
+    /// Room for the worst case is taken first, so the elements are added without growing part-way. Reserving more
+    /// than it needs is the price, and it is given back by `ShrinkToFit`. Terminates the program when that room
+    /// cannot be had.
+    /// Runs in time proportional to `other`.
+    /// @param other the collection to compare or combine with
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#union-with
+    pub func UnionWith(&var self, other: &Self) {
+        if other.Length() == 0 { return; }
+        self.Reserve(other.Length());
+
+        var walker = other.Iterate();
+        var walking = true;
+        while walking {
+            match walker.Next() {
+                .Some(value) => {
+                    self.Insert(value);
+                },
+                none => {
+                    walking = false;
+                }
+            }
+        }
+        return;
+    }
+
+    /// Removes every element this set has that `other` does not.
+    /// `self` is borrowed mutably; `other` is borrowed and left alone. Whatever leaves is destroyed, since nobody
+    /// asked for it back.
+    /// Allocates nothing, so it cannot fail: a set only ever gets smaller here.
+    /// @param other the collection to compare or combine with
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#intersect-with
+    pub func IntersectWith(&var self, other: &Self) {
+        if self.Length() == 0 { return; }
+        // Removing shifts the entries that follow a slot back into it, and a chain that runs past the end of the
+        // table shifts them past the end too — so no single sweep in either direction can be sure it looked at
+        // everything, and which entries move depends on where the seed happened to put them. Staying on a slot that
+        // was just emptied covers what shifted into it, and a whole sweep that removes nothing is the proof that
+        // there is nothing left to remove.
+        var sweeping = true;
+        while sweeping {
+            sweeping = false;
+            var index: uint = 0;
+            while index < self.table.Capacity() {
+                // Safety: the table invariant: the slot is below the capacity and occupied, checked first, so its key
+                // is initialized.
+                if self.table.IsOccupied(index) && !unsafe { other.Contains(self.table.keys[index]) } {
+                    // Safety: the same occupied slot; its key is moved out before `Vacate` closes it.
+                    unsafe {
+                        let taken = move self.table.keys[index];
+                        self.table.Vacate(index);
+                    }
+                    sweeping = true;
+                }
+                else {
+                    index = index + 1;
+                }
+            }
+        }
+    }
+
+    /// Removes every element this set has that `other` also has.
+    /// `self` is borrowed mutably; `other` is borrowed and left alone. Whatever leaves is destroyed.
+    /// Allocates nothing, so it cannot fail.
+    /// @param other the collection to compare or combine with
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#subtract
+    pub func Subtract(&var self, other: &Self) {
+        if self.Length() == 0 || other.Length() == 0 { return; }
+        // Swept the way `IntersectWith` is, and for the same reason.
+        var sweeping = true;
+        while sweeping {
+            sweeping = false;
+            var index: uint = 0;
+            while index < self.table.Capacity() {
+                // Safety: the table invariant: the slot is below the capacity and occupied, checked first, so its key
+                // is initialized.
+                if self.table.IsOccupied(index) && unsafe { other.Contains(self.table.keys[index]) } {
+                    // Safety: the same occupied slot; its key is moved out before `Vacate` closes it.
+                    unsafe {
+                        let taken = move self.table.keys[index];
+                        self.table.Vacate(index);
+                    }
+                    sweeping = true;
+                }
+                else {
+                    index = index + 1;
+                }
+            }
+        }
+    }
+
+    /// Keeps the elements that are in exactly one of the two sets.
+    /// `self` is borrowed mutably; `other` is borrowed and left alone. Elements shared by both leave and are
+    /// destroyed; elements only `other` has are copied in.
+    /// Room for the worst case is taken first, as `UnionWith` takes it, and the program terminates when that room
+    /// cannot be had.
+    /// @param other the collection to compare or combine with
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#symmetric-difference-with
+    pub func SymmetricDifferenceWith(&var self, other: &Self) {
+        if other.Length() == 0 { return; }
+        self.Reserve(other.Length());
+
+        var walker = other.Iterate();
+        var walking = true;
+        while walking {
+            match walker.Next() {
+                .Some(value) => {
+                    match self.table.Find(value, self.hash, self.equals) {
+                        .Some(slot) => {
+                            // Safety: the table invariant: `Find` names only an occupied slot below the capacity; its
+                            // key is moved out before `Vacate` closes the slot.
+                            unsafe {
+                                let taken = move self.table.keys[slot];
+                                self.table.Vacate(slot);
+                            }
+                        },
+                        none => {
+                            self.Insert(value);
+
+                        }
+                    }
+                },
+                none => {
+                    walking = false;
+                }
+            }
+        }
+        return;
+    }
+
+    /// An independent set holding a copy of every element of this one.
+    /// `self` is borrowed and left alone. The copy has its own storage from the same allocator and the same seed, so
+    /// the two lay their elements out alike.
+    /// Elements are copied with `=`, so the element type must be plain data that `Core::Copyable` describes; an
+    /// owning element type is rejected while compiling, at the copy. Terminates the program when the storage cannot
+    /// be had.
+    /// @returns an independent copy
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#clone
+    pub func Clone(&self) -> Self {
+        var copy = HashSet::WithSeed<T>(self.table.allocator, self.table.seed, self.hash, self.equals);
+        copy.Reserve(self.Length());
+        var walker = self.Iterate();
+        var walking = true;
+        while walking {
+            match walker.Next() {
+                .Some(value) => {
+                    copy.Insert(value);
+                },
+                none => {
+                    walking = false;
+                }
+            }
+        }
+        return move copy;
+    }
+}
+
+/// An iterator over the elements of a set, by copy.
+/// Borrows the set, so the set must outlive it and must not be inserted into or removed from while it is alive.
+/// @typeParam T the element type
+/// @see https://rux-lang.dev/docs/api/collections/hash-set#hash-set-iterator
+pub struct HashSetIterator<T> {
+    /// Raw borrowed table storage. Kept raw because references cannot be fields.
+    keys: *T;
+    states: *uint8;
+    capacity: uint;
+    /// The slot to look at next.
+    cursor: uint;
+}
+
+extend HashSetIterator<T> : Iterator {
+    /// The next element, or `none` once every slot has been looked at.
+    /// `self` is borrowed mutably and advanced. The element is a copy; a set of things that own something is walked
+    /// with `NextElement` instead.
+    /// @returns the next element, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#hash-set-iterator-next
+    pub func Next(&var self) -> T? {
+        var index = self.cursor;
+        while index < self.capacity {
+            // Safety: `index < self.capacity`, checked by the loop, and the runs are the set's, which `Iterate`
+            // requires to outlive this walk unchanged, so by the table invariant the state byte is written.
+            if unsafe { self.states[index] } != SlotEmpty {
+                self.cursor = index + 1;
+                // Safety: the same slot of the set's runs, occupied, checked above, so its key is initialized.
+                return .Some(unsafe { self.keys[index] });
+            }
+            index++;
+        }
+        self.cursor = index;
+        return none;
+    }
+}
+
+/// An iterator that takes a set apart, yielding each element by value.
+/// Move-only: it owns the storage the set owned. Whatever is left when its life ends is destroyed with it.
+/// @typeParam T the element type
+/// @see https://rux-lang.dev/docs/api/collections/hash-set#hash-set-into-iterator
+pub struct HashSetIntoIterator<T> {
+    /// The table taken from the set.
+    table: Table<T, ()>;
+    /// The slot to look at next.
+    cursor: uint;
+}
+
+extend HashSetIntoIterator<T> {
+}
+
+extend HashSetIntoIterator<T> : Iterator {
+    /// The next element, moved out, or `none` once every slot has been looked at.
+    /// `self` is borrowed mutably and advanced. The slot is emptied as the element leaves, so what remains for the
+    /// destructor is exactly what nobody took.
+    /// @returns the next element, or `none` at the end
+    /// @see https://rux-lang.dev/docs/api/collections/hash-set#hash-set-into-iterator-next
+    pub func Next(&var self) -> T? {
+        var index = self.cursor;
+        while index < self.table.Capacity() {
+            if self.table.IsOccupied(index) {
+                // Safety: the table invariant: the slot is below the capacity and occupied, checked above, so its key
+                // is initialized; it is moved out and the slot is marked empty at once.
+                unsafe {
+                    let taken = move self.table.keys[index];
+                    self.table.states[index] = SlotEmpty;
+                    self.table.length = self.table.length - 1;
+                    self.cursor = index + 1;
+                    return .Some(move taken);
+                }
+            }
+            index++;
+        }
+        self.cursor = index;
+        return none;
+    }
+}
