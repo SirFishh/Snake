@@ -1,0 +1,49 @@
+// The sine of an angle in radians.
+// Argument reduction against Pi carried in enough parts to be exact, then the shared kernel in `Trig.rux`. The
+// reduction is the whole difficulty: a naive one loses a bit of the answer for every bit the argument grows,
+// so a large angle would be meaningless. Error at most one ulp for every finite argument; an infinity is a NaN.
+
+import Core::float64;
+
+/// Computes the sine of `x`, where `x` is in radians.
+/// The error is at most one ulp for every finite argument. Exact argument reduction keeps a large angle no less
+/// accurate than a small one. A signed zero returns itself; an infinity returns a NaN, and a NaN remains a NaN.
+/// @param x angle in radians
+/// @returns the sine of `x`, in `[-1, 1]`, or a NaN when `x` is not finite
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#sin
+pub func Sin(x: float64) -> float64 {
+    // NaN is the only value that differs from itself, and it propagates.
+    if IsNan(x) { return x; }
+    // Sine has no limit at infinity.
+    if IsInfinite(x) { return float64::NaN; }
+    // Below 2^-27 the cubic term is under half an ulp of x, so sin(x) is x. Returning x also keeps the sign of a zero:
+    // sin(-0.0) is -0.0.
+    if x < 7.450580596923828e-9 && x > -7.450580596923828e-9 { return x; }
+    let negative = x < 0.0;
+    let ax = if negative { -x } else { x };
+    var result = 0.0;
+    if ax <= QuarterPi {
+        // Already inside the kernel's range, so nothing to reduce.
+        result = KernelSin(ax, 0.0);
+    } else {
+        let red = RemPio2(ax);
+        if red.quadrant == 0 {
+            result = KernelSin(red.hi, red.lo);
+        } else if red.quadrant == 1 {
+            result = KernelCos(red.hi, red.lo);
+        } else if red.quadrant == 2 {
+            result = -KernelSin(red.hi, red.lo);
+        } else {
+            result = -KernelCos(red.hi, red.lo);
+        }
+    }
+    return if negative { -result } else { result };
+}
+
+/// Computes the sine of `x` at `float32` precision, where `x` is in radians.
+/// @param x angle in radians
+/// @returns the sine of `x`, in `[-1, 1]`, or a NaN when `x` is not finite
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#sin
+pub func Sin(x: float32) -> float32 {
+    return Sin(x as float64) as float32;
+}

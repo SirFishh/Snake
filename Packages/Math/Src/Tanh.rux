@@ -1,0 +1,35 @@
+// The hyperbolic tangent.
+// Three ranges: through `Expm1` near zero, where the closed form cancels; the ordinary expression in the
+// middle; and `±1` at the top, where the true value is within an ulp of it. Odd and bounded, so a signed zero
+// returns itself and the infinities return `-1` and `1` exactly.
+
+/// Computes the hyperbolic tangent of `x`.
+/// The result lies in `[-1, 1]`. A signed zero returns itself, infinities map to the matching endpoint, and a NaN
+/// remains a NaN.
+/// @param x hyperbolic angle
+/// @returns the hyperbolic tangent of `x`
+/// @see https://rux-lang.dev/docs/api/math/hyperbolic#tanh
+pub func Tanh(x: float64) -> float64 {
+    if IsNan(x) { return x; }
+    let negative = SignBit(x);
+    let ax = Abs(x);
+    if ax == 0.0 { return x; }
+    if ax >= 22.0 { return if negative { -1.0 } else { 1.0 }; }
+    var y = 0.0;
+    if ax < 1.0 {
+        let t = Expm1(-2.0 * ax);
+        y = -t / (t + 2.0);
+    } else {
+        let t = Expm1(2.0 * ax);
+        y = 1.0 - 2.0 / (t + 2.0);
+    }
+    return if negative { -y } else { y };
+}
+
+/// Computes the hyperbolic tangent of `x` at `float32` precision.
+/// @param x hyperbolic angle
+/// @returns the hyperbolic tangent of `x`
+/// @see https://rux-lang.dev/docs/api/math/hyperbolic#tanh
+pub func Tanh(x: float32) -> float32 {
+    return Tanh(x as float64) as float32;
+}

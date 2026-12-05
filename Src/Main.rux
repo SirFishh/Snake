@@ -1,7 +1,8 @@
-import Io::{Print, PrintLine};
+import Io::{Print};
 import Time::{SleepFor, Duration};
 import Allocator::{SystemAllocator};
 import Collections::{Vector};
+import Random::{Pcg64Dxsm, UniformBelow};
 
 #Link("pdcurses.dll", "initscr")
 extern func Initscr() -> *opaque;
@@ -35,14 +36,29 @@ extern func WClear(window: *opaque);
 
 const UpdateTime = Duration::FromMilliseconds(400);
 const MapSize: int = 10;
+
 pub var windowShouldClose: bool = false;
 pub var moveVector: Axis = Axis{x: 1, y: 0};
 pub var isDead: bool = false;
+pub var tailLen: int = 0;
+pub var badApple: Axis = Axis{x: 0, y: 0};
 
 pub struct Axis
 {
     x: int;
     y: int;
+}
+
+
+func GenRandomNumber(generator: &var Pcg64Dxsm) -> uint64 {
+    let rn = UniformBelow<Pcg64Dxsm>(generator, MapSize as uint64);
+    return rn;
+}
+func GenRandomPos(generator: &var Pcg64Dxsm) -> Axis
+{
+    let xrand = GenRandomNumber(generator);
+    let yrand = GenRandomNumber(generator);
+    return Axis{x: xrand as int, y: yrand as int};
 }
 func PlayerInput(win: *opaque)
 {
@@ -71,24 +87,28 @@ func PlayerInput(win: *opaque)
     {
         windowShouldClose = true;
     }
-
+    
 }
-
 func Main() -> int  {
     
     let allocator = SystemAllocator();
+    var random = Pcg64Dxsm(2026);
     var positions = Vector<Axis>(allocator);
-
+    
     let win: *opaque = unsafe { Initscr()};
     
     //grid [row][column]
     var map: char[MapSize][MapSize] = [['n'; MapSize]; MapSize];
-
+    
     unsafe {NoEcho()};
     unsafe {NoDelay(win, true)};
     
     var snakePosX: int = MapSize / 2;
     var snakePosY: int = MapSize / 2;
+
+    //Apple Generation
+    badApple = GenRandomPos(random);
+    
     //Main game loop
     while(!windowShouldClose)
     {
@@ -100,14 +120,13 @@ func Main() -> int  {
                     unsafe {MoveAddChar(x, y, '.')};
                 }
             }
+            unsafe {MoveAddChar(badApple.y as uint, badApple.x as uint, '+')};
         }
         else
         {
             unsafe { WClear(win) };
             unsafe { PrintW("Game over \n q - quit".data) };
         }
-
-
         
         //Snake render
         PlayerInput(win);
@@ -115,31 +134,44 @@ func Main() -> int  {
         snakePosX += moveVector.x;
         snakePosY += moveVector.y;
 
-        
-        if !isDead
-        {
-            positions.Push(Axis{x: snakePosX, y: snakePosY});
-            unsafe {MoveAddChar(snakePosY as uint, snakePosX as uint, '@')};
-        }
-        unsafe {Refresh()};
-
-        
-
         //Map board
-        if snakePosX == MapSize || snakePosX == 0 || snakePosY > MapSize || snakePosY == 0
+        if snakePosX == MapSize || snakePosX == -1 || snakePosY == MapSize || snakePosY == -1
         {
             isDead = true;
         }
 
+        //Apple eat
+        if snakePosX == badApple.x && snakePosY == badApple.y
+        {
+            tailLen++;
+            badApple = GenRandomPos(random);
+        }
+        
+        if !isDead
+        {
+            positions.Push(Axis{x: snakePosX, y: snakePosY});
+            if tailLen > 0 
+            {
+                
+                for i in 0..tailLen
+                {   
+                    let position: Axis = positions.Get(positions.Length() - 2 - (i as uint)) ?? Axis{x: 0, y: 0}; 
+                    unsafe {MoveAddChar(position.y as uint, position.x as uint, '#')};
+                    if snakePosX == position.x && snakePosY == position.y
+                    {
+                        isDead = true;
+                    }
+                }
+            }
+            unsafe {MoveAddChar(snakePosY as uint, snakePosX as uint, '@')};
+        }
+        
+        
+        
+        
+        unsafe {Refresh()};
         try SleepFor(UpdateTime) catch { _ => { Print("Time Error"); }};
     }
     unsafe {Endwin()};
-    
-    
-    PrintLine(windowShouldClose);
-    let a: Axis = positions.Get(0) ?? Axis{x: 0, y: 0};
-    PrintLine("X: {}", a.x);
-    PrintLine("Y: {}", a.y);
-    PrintLine("Len: {}", positions.Length());
     return 0;
 }

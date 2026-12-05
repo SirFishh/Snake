@@ -1,0 +1,29 @@
+// The hyperbolic cotangent.
+// The reciprocal of `Tanh`, computed through the same expression rather than as a division of it, so the
+// approach to `±1` at large arguments does not cost a rounding. A signed zero maps to an infinity of the same
+// sign, and the infinities map to `-1` and `1`.
+
+/// Computes the hyperbolic cotangent of `x`.
+/// A signed zero maps to an infinity with the same sign, infinities map to `-1` or `1`, and a NaN remains a NaN.
+/// @param x hyperbolic angle
+/// @returns the hyperbolic cotangent of `x`
+/// @see https://rux-lang.dev/docs/api/math/hyperbolic#cotanh
+pub func Cotanh(x: float64) -> float64 {
+    if IsNan(x) { return x; }
+    let negative = SignBit(x);
+    let ax = Abs(x);
+    if ax == 0.0 { return 1.0 / x; }
+    if ax < 3.725290298461914e-9 { return 1.0 / x; }
+    if ax >= 22.0 { return if negative { -1.0 } else { 1.0 }; }
+    let t = Expm1(2.0 * ax);
+    let y = 1.0 + 2.0 / t;
+    return if negative { -y } else { y };
+}
+
+/// Computes the hyperbolic cotangent of `x` at `float32` precision.
+/// @param x hyperbolic angle
+/// @returns the hyperbolic cotangent of `x`
+/// @see https://rux-lang.dev/docs/api/math/hyperbolic#cotanh
+pub func Cotanh(x: float32) -> float32 {
+    return Cotanh(x as float64) as float32;
+}

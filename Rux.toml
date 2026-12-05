@@ -21,3 +21,5 @@ Collections = { Path = "Packages/Collections"}
 Algorithms = { Path = "Packages/Algorithms"}
 Hash = { Path = "Packages/Hash"}
 Entropy = { Path = "Packages/Entropy"}
+Random = { Path = "Packages/Random"}
+Math = { Path = "Packages/Math"}

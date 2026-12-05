@@ -1,0 +1,70 @@
+// The sine and the cosine of one angle, from one argument reduction.
+// The reduction is the expensive part and both functions need the same one, so asking for both here costs
+// little more than asking for either separately — which is what a rotation, a polar conversion or a Fourier
+// term actually wants. The two results are identical to what `Sin` and `Cos` return for the same argument.
+
+import Core::float64;
+
+/*
+    Sine and cosine of the same angle, from one reduction. Accuracy: error at most 1 ulp in each, the same as computing
+    them separately. The reason to have this is not accuracy but work: the argument reduction is by far the expensive
+    part of either function, and a rotation, a polar conversion or a complex exponential needs both values of the same
+    angle. Doing the reduction once halves the cost, and it also guarantees the two results describe the *same* angle,
+    which two independent reductions of the same argument do anyway but only because they are deterministic.
+*/
+
+/// Computes the sine and cosine of `angle` from one argument reduction.
+/// Returns `(sine, cosine)`. Equivalent to calling `Sin` and `Cos` separately, at roughly half the cost.
+/// @param angle angle in radians
+/// @returns `(sine, cosine)` for `angle`
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#sin-cos
+pub func SinCos(angle: float64) -> (float64, float64) {
+    // NaN propagates into both.
+    if IsNan(angle) { return (angle, angle); }
+    // Neither has a limit at infinity.
+    if IsInfinite(angle) { return (float64::NaN, float64::NaN); }
+    // Below 2^-27 the sine is the angle - which also keeps the sign of a zero - and the cosine is one, since the
+    // quadratic term is under half an ulp.
+    if angle < 7.450580596923828e-9 && angle > -7.450580596923828e-9 { return (angle, 1.0); }
+    let negative = angle < 0.0;
+    let magnitude = if negative { -angle } else { angle };
+    var sineOfMagnitude = 0.0;
+    var cosineValue = 0.0;
+    if magnitude <= QuarterPi {
+        sineOfMagnitude = KernelSin(magnitude, 0.0);
+        cosineValue = KernelCos(magnitude, 0.0);
+    }
+    else {
+        let reduced = RemPio2(magnitude);
+        let kernelSine = KernelSin(reduced.hi, reduced.lo);
+        let kernelCosine = KernelCos(reduced.hi, reduced.lo);
+        if reduced.quadrant == 0 {
+            sineOfMagnitude = kernelSine;
+            cosineValue = kernelCosine;
+        }
+        else if reduced.quadrant == 1 {
+            sineOfMagnitude = kernelCosine;
+            cosineValue = -kernelSine;
+        }
+        else if reduced.quadrant == 2 {
+            sineOfMagnitude = -kernelSine;
+            cosineValue = -kernelCosine;
+        }
+        else {
+            sineOfMagnitude = -kernelCosine;
+            cosineValue = kernelSine;
+        }
+    }
+    // Sine is odd and cosine is even, so only one of them notices the sign.
+    return (if negative { -sineOfMagnitude } else { sineOfMagnitude }, cosineValue);
+}
+
+/// Computes the sine and cosine of `angle` at `float32` precision.
+/// Returns `(sine, cosine)`.
+/// @param angle angle in radians
+/// @returns `(sine, cosine)` for `angle`
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#sin-cos
+pub func SinCos(angle: float32) -> (float32, float32) {
+    let (wideSine, wideCosine) = SinCos(angle as float64);
+    return (wideSine as float32, wideCosine as float32);
+}

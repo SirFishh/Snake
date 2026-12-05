@@ -1,0 +1,45 @@
+// The cosine of an angle in radians.
+// Argument reduction against Pi carried in enough parts to be exact, then the shared kernel in `Trig.rux`. The
+// reduction is the whole difficulty: a naive one loses a bit of the answer for every bit the argument grows,
+// so a large angle would be meaningless. Error at most one ulp for every finite argument; an infinity is a NaN.
+
+import Core::float64;
+
+/// Computes the cosine of `x`, where `x` is in radians.
+/// The error is at most one ulp for every finite argument. Exact argument reduction keeps a large angle no less
+/// accurate than a small one. Either signed zero returns `1.0`; an infinity returns a NaN, and a NaN remains a NaN.
+/// @param x angle in radians
+/// @returns the cosine of `x`, in `[-1, 1]`, or a NaN when `x` is not finite
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#cos
+pub func Cos(x: float64) -> float64 {
+    // NaN is the only value that differs from itself, and it propagates.
+    if IsNan(x) { return x; }
+    // Cosine has no limit at infinity.
+    if IsInfinite(x) { return float64::NaN; }
+    // Below 2^-27 the quadratic term is under half an ulp of 1.
+    if x < 7.450580596923828e-9 && x > -7.450580596923828e-9 { return 1.0; }
+    // Cosine is even, so the sign of the argument never reaches the result.
+    let ax = if x < 0.0 { -x } else { x };
+    if ax <= QuarterPi {
+        // Already inside the kernel's range, so nothing to reduce.
+        return KernelCos(ax, 0.0);
+    }
+    let red = RemPio2(ax);
+    if red.quadrant == 0 {
+        return KernelCos(red.hi, red.lo);
+    } else if red.quadrant == 1 {
+        return -KernelSin(red.hi, red.lo);
+    } else if red.quadrant == 2 {
+        return -KernelCos(red.hi, red.lo);
+    }
+    return KernelSin(red.hi, red.lo);
+}
+
+/// Computes the cosine of `x` at `float32` precision, where `x` is in radians.
+/// The wide computation carries more precision than the result requires before being rounded to `float32`.
+/// @param x angle in radians
+/// @returns the cosine of `x`, in `[-1, 1]`, or a NaN when `x` is not finite
+/// @see https://rux-lang.dev/docs/api/math/trigonometry#cos
+pub func Cos(x: float32) -> float32 {
+    return Cos(x as float64) as float32;
+}

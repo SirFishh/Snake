@@ -1,0 +1,99 @@
+// The floating-point remainder, which is exact whenever it is defined.
+// Computed by repeated scaled subtraction rather than through a division, so no rounding enters and the result
+// is the true remainder rather than the nearest representable one. The sign follows the dividend, as C's
+// `fmod` does. A zero divisor or an infinite dividend has no remainder and gives a NaN.
+
+/// Computes the floating-point remainder of `x / y`, with the sign of `x`.
+/// The result is `x - n * y`, where `n` is `x / y` truncated toward zero. Its magnitude is less than `|y|`. A zero
+/// divisor, an infinite dividend, or a NaN operand returns a NaN; an infinite divisor returns `x`. The significands are
+/// reduced with integer long division so the intermediate product cannot discard the remainder.
+/// @param x dividend
+/// @param y divisor
+/// @returns the exact remainder, or a NaN when no remainder is defined
+/// @see https://rux-lang.dev/docs/api/math/rounding#mod
+pub func Mod(x: float64, y: float64) -> float64 {
+    var uxi = FloatBits(x);
+    let uyi = FloatBits(y);
+    var ex = ((uxi >> 52) & 0x7FF) as int64;
+    var ey = ((uyi >> 52) & 0x7FF) as int64;
+    let sx = uxi & 0x8000000000000000;
+    let ax = uxi & 0x7FFFFFFFFFFFFFFF;
+    let ay = uyi & 0x7FFFFFFFFFFFFFFF;
+    // There is no remainder when y is zero, when y is a NaN, or when x is an infinity or a NaN. Every one of those
+    // cases is a NaN, and x*y/(x*y) produces it while propagating whichever NaN came in.
+    if ay == 0 || IsNan(y) || ex == 0x7FF {
+        let p = x * y;
+        return p / p;
+    }
+    // |x| < |y| leaves x untouched; |x| == |y| leaves a zero signed like x.
+    if ax <= ay {
+        if ax == ay { return 0.0 * x; }
+        return x;
+    }
+    // Strip both down to bare significands. A subnormal has no implicit leading one, so its leading bit has to be found
+    // and shifted up, which is what drives its exponent below zero.
+    if ex == 0 {
+        var t = uxi << 12;
+        while (t >> 63) == 0 {
+            ex--;
+            t <<= 1;
+        }
+        uxi <<= ((1 - ex) as uint64);
+    } else {
+        uxi &= 0xFFFFFFFFFFFFF;
+        uxi |= 0x10000000000000;
+    }
+    var uy = uyi;
+    if ey == 0 {
+        var t = uyi << 12;
+        while (t >> 63) == 0 {
+            ey--;
+            t <<= 1;
+        }
+        uy <<= ((1 - ey) as uint64);
+    } else {
+        uy &= 0xFFFFFFFFFFFFF;
+        uy |= 0x10000000000000;
+    }
+    // x mod y, one bit of quotient at a time. A borrow out of the top means the divisor did not fit, and the
+    // subtraction is thrown away.
+    while ex > ey {
+        let d = uxi -% uy;
+        if (d >> 63) == 0 {
+            if d == 0 { return 0.0 * x; }
+            uxi = d;
+        }
+        uxi <<= 1;
+        ex--;
+    }
+    let d = uxi -% uy;
+    if (d >> 63) == 0 {
+        if d == 0 { return 0.0 * x; }
+        uxi = d;
+    }
+    // Renormalize: the remainder is smaller than y, so its leading one has slipped below bit 52.
+    while (uxi >> 52) == 0 {
+        uxi <<= 1;
+        ex--;
+    }
+    // Put the exponent back on, or shift the significand down into the subnormals when the exponent ran out of room
+    // below one.
+    if ex > 0 {
+        uxi -= 0x10000000000000;
+        uxi |= (ex as uint64) << 52;
+    } else {
+        uxi >>= ((1 - ex) as uint64);
+    }
+    return FromBits(uxi | sx);
+}
+
+/// Computes the floating-point remainder of `x / y` at `float32` precision, with the sign of `x`.
+/// The exact remainder of two `float32` values is representable as `float32`, so the wide computation narrows without
+/// losing information.
+/// @param x dividend
+/// @param y divisor
+/// @returns the exact remainder, or a NaN when no remainder is defined
+/// @see https://rux-lang.dev/docs/api/math/rounding#mod
+pub func Mod(x: float32, y: float32) -> float32 {
+    return Mod(x as float64, y as float64) as float32;
+}
