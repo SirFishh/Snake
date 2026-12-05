@@ -1,5 +1,5 @@
 
-# Snake (Rux)
+# Snake (Rux 0.4.0)
 
 A Rux implementation of the snake.
 
@@ -10,11 +10,3 @@ A Rux implementation of the snake.
 Program uses FFI to call PDCurses functions.
 
 > The default Rux package manager (rux install) is not working yet, so all required packages are included in the project folder.
-
-
-## TODO
-
-- Score counter
-- Tail
-- Apples
-- Linux support
